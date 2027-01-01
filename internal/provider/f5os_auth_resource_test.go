@@ -3,7 +3,9 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,10 +17,13 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/stretchr/testify/assert"
@@ -1978,6 +1983,1178 @@ resource "f5os_auth" "test" {
   ]
 }
 `
+
+// ---------------------------------------------------------------------------
+// Role ldap_group
+// ---------------------------------------------------------------------------
+
+func testAccRoleConfigURI(rolename string) string {
+	return "/openconfig-system:system/aaa/authentication/f5-system-aaa:roles/f5-system-aaa:role=" + rolename + "/f5-system-aaa:config"
+}
+
+// testAccDeviceRoleLdapGroup GETs the role's config container straight from
+// the device and returns its ldap-group leaf ("" when unset).
+func testAccDeviceRoleLdapGroup(client *f5os.F5os, rolename string) (string, error) {
+	resp, err := client.GetRequest(testAccRoleConfigURI(rolename))
+	if err != nil {
+		return "", fmt.Errorf("GET role %s config failed: %w", rolename, err)
+	}
+	var raw map[string]map[string]interface{}
+	if err := json.Unmarshal(resp, &raw); err != nil {
+		return "", fmt.Errorf("invalid JSON for role %s config: %w", rolename, err)
+	}
+	for _, cfg := range raw {
+		if v, ok := cfg["ldap-group"].(string); ok {
+			return v, nil
+		}
+	}
+	return "", nil
+}
+
+// testAccSetDeviceRoleLdapGroup writes (or, for "", removes) a role's
+// ldap-group directly on the device, independent of the provider code.
+func testAccSetDeviceRoleLdapGroup(client *f5os.F5os, rolename, group string) error {
+	if group == "" {
+		return client.DeleteRequest(testAccRoleConfigURI(rolename) + "/f5-system-aaa:ldap-group")
+	}
+	body, err := json.Marshal(map[string]map[string]string{
+		"f5-system-aaa:config": {"f5-system-aaa:rolename": rolename, "f5-system-aaa:ldap-group": group},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = client.PatchRequest(testAccRoleConfigURI(rolename), body)
+	return err
+}
+
+// testAccCheckRoleLdapGroupApplied verifies against the device (not state)
+// that each role has the expected ldap-group.
+func testAccCheckRoleLdapGroupApplied(expected map[string]string) tfresource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		client, err := newTestClientFromEnv()
+		if err != nil {
+			return fmt.Errorf("failed to create client: %w", err)
+		}
+		for role, want := range expected {
+			got, err := testAccDeviceRoleLdapGroup(client, role)
+			if err != nil {
+				return err
+			}
+			if got != want {
+				return fmt.Errorf("role %s ldap-group: device has %q, want %q", role, got, want)
+			}
+		}
+		return nil
+	}
+}
+
+// testAccRoleLdapGroupSandbox records the auth order and the operator/user
+// remote-gid and ldap-group baselines, and registers a t.Cleanup that restores
+// them. It skips the test when the device cannot be preserved safely.
+func testAccRoleLdapGroupSandbox(t *testing.T) (*f5os.F5os, []string, map[string]string) {
+	t.Helper()
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Skipf("Cannot create f5os client: %v", err)
+	}
+
+	authBaseline := captureAuthOrderBaseline(t)
+	if len(authBaseline) == 0 || authBaseline[0] != "local" {
+		t.Skip("authentication order must already have local first")
+	}
+	for _, method := range authBaseline {
+		if !slices.Contains([]string{"local", "radius", "tacacs", "ldap"}, method) {
+			t.Skipf("cannot safely preserve authentication method %q", method)
+		}
+	}
+
+	roles := []string{"operator", "user"}
+	baseline := map[string]string{}
+	roleBaseline, err := client.GetRoleDetails()
+	if err != nil {
+		t.Fatalf("read role baseline: %v", err)
+	}
+	for _, role := range roles {
+		group, err := testAccDeviceRoleLdapGroup(client, role)
+		if err != nil {
+			t.Skipf("Cannot read role %s from device: %v", role, err)
+		}
+		baseline[role] = group
+	}
+	t.Cleanup(func() {
+		c, err := newTestClientFromEnv()
+		if err != nil {
+			t.Errorf("cleanup failed to create client: %v", err)
+			return
+		}
+		for role, group := range baseline {
+			current, err := testAccDeviceRoleLdapGroup(c, role)
+			if err != nil {
+				t.Errorf("read %s ldap-group during cleanup: %v", role, err)
+				continue
+			}
+			if current != group {
+				if err := testAccSetDeviceRoleLdapGroup(c, role, group); err != nil {
+					t.Errorf("restore %s ldap-group: %v", role, err)
+					continue
+				}
+			}
+			current, err = testAccDeviceRoleLdapGroup(c, role)
+			if err != nil || current != group {
+				t.Errorf("verify %s ldap-group restoration: %v", role, err)
+			}
+		}
+		currentRoles, err := c.GetRoleDetails()
+		if err != nil {
+			t.Errorf("read role GIDs during cleanup: %v", err)
+		} else {
+			for _, role := range roles {
+				want := roleBaseline[role].RemoteGID
+				if currentRoles[role].RemoteGID != want {
+					if want == 0 {
+						err = c.ClearRoleRemoteGID(role)
+					} else {
+						gid := int64(want)
+						err = c.SetRoleConfig(role, &gid)
+					}
+					if err != nil {
+						t.Errorf("restore %s remote GID: %v", role, err)
+					}
+				}
+			}
+			currentRoles, err = c.GetRoleDetails()
+			if err != nil {
+				t.Errorf("verify role GID restoration: %v", err)
+			} else {
+				for _, role := range roles {
+					if currentRoles[role].RemoteGID != roleBaseline[role].RemoteGID {
+						t.Errorf("%s remote GID does not match baseline", role)
+					}
+				}
+			}
+		}
+		rawMethods, err := c.GetAuthOrder()
+		if err != nil {
+			t.Errorf("read auth order during cleanup: %v", err)
+			return
+		}
+		if !slices.Equal(mapOpenConfigMethodsToFriendly(rawMethods), authBaseline) {
+			if err := c.SetAuthOrder(authBaseline); err != nil {
+				t.Errorf("restore auth order: %v", err)
+				return
+			}
+			rawMethods, err = c.GetAuthOrder()
+			if err != nil || !slices.Equal(mapOpenConfigMethodsToFriendly(rawMethods), authBaseline) {
+				t.Errorf("verify auth order restoration: %v", err)
+			}
+		}
+	})
+	return client, authBaseline, baseline
+}
+
+// TestAccAuthResourceRoleLdapGroup verifies that remote_roles[].ldap_group is
+// sent to the device, read back into state, updated in place, and restored to
+// its original value on destroy.
+//
+// Safety: uses the "operator" and "user" roles, records their ldap-group
+// baselines first, pre-sets "user" to a known original value, and restores
+// both baselines in t.Cleanup.
+func TestAccAuthResourceRoleLdapGroup(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	client, authBaseline, baseline := testAccRoleLdapGroupSandbox(t)
+
+	// A pre-existing value on "user" that destroy must put back.
+	const userOriginal = "cn=original_guests"
+	if err := testAccSetDeviceRoleLdapGroup(client, "user", userOriginal); err != nil {
+		t.Fatalf("set original user ldap-group: %v", err)
+	}
+
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: tfresource.ComposeTestCheckFunc(
+			testAccCheckAuthDestroyRestoresBaseline(authBaseline),
+			testAccCheckRoleLdapGroupApplied(map[string]string{"operator": baseline["operator"], "user": ""}),
+		),
+		Steps: []tfresource.TestStep{
+			// Step 1: Create with ldap_group on both roles
+			{
+				Config: testAccAuthResourceRoleLdapGroupConfig,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+						"rolename": "operator", "ldap_group": "cn=f5_admins",
+					}),
+					tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+						"rolename": "user", "ldap_group": "cn=f5_guests",
+					}),
+					testAccCheckRoleLdapGroupApplied(map[string]string{"operator": "cn=f5_admins", "user": "cn=f5_guests"}),
+				),
+			},
+			// Step 2: Update one role's ldap_group
+			{
+				Config: testAccAuthResourceRoleLdapGroupConfigUpdated,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+						"rolename": "operator", "ldap_group": "cn=f5_operators",
+					}),
+					tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+						"rolename": "user", "ldap_group": "cn=f5_guests",
+					}),
+					testAccCheckRoleLdapGroupApplied(map[string]string{"operator": "cn=f5_operators", "user": "cn=f5_guests"}),
+				),
+			},
+			// Step 3: Omit ldap_group from the config. The attribute is
+			// Optional+Computed, so the value on the device is kept (neither
+			// cleared nor changed), in state and on the device.
+			{
+				Config: testAccAuthResourceRoleLdapGroupConfigOmitted,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+						"rolename": "operator", "ldap_group": "cn=f5_operators",
+					}),
+					tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+						"rolename": "user", "ldap_group": "cn=f5_guests",
+					}),
+					testAccCheckRoleLdapGroupApplied(map[string]string{"operator": "cn=f5_operators", "user": "cn=f5_guests"}),
+				),
+			},
+			// Step 4: Import. ldap_group must be read from the device for the
+			// roles that have one. Import returns every role on the device, so
+			// the check looks the roles up by name.
+			{
+				ResourceName:  "f5os_auth.test",
+				ImportState:   true,
+				ImportStateId: "auth",
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected 1 imported state, got %d", len(states))
+					}
+					got := map[string]string{}
+					for key, name := range states[0].Attributes {
+						if strings.HasPrefix(key, "remote_roles.") && strings.HasSuffix(key, ".rolename") {
+							prefix := strings.TrimSuffix(key, "rolename")
+							got[name] = states[0].Attributes[prefix+"ldap_group"]
+						}
+					}
+					for role, want := range map[string]string{"operator": "cn=f5_operators", "user": "cn=f5_guests"} {
+						if got[role] != want {
+							return fmt.Errorf("imported %s ldap_group = %q, want %q (all imported: %v)", role, got[role], want, got)
+						}
+					}
+					return nil
+				},
+			},
+			{
+				Config: testAccAuthResourceRoleLdapGroupConfigRemoved,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "remote_roles.#", "1"),
+					testAccCheckRoleLdapGroupApplied(map[string]string{"operator": "cn=f5_operators", "user": ""}),
+				),
+			},
+			// Destroy is automatic: CheckDestroy verifies restoration.
+		},
+	})
+}
+
+// testAccAuthOrderHCL renders an auth_order attribute that preserves the
+// device's current order.
+func testAccAuthOrderHCL(order []string) string {
+	quoted := make([]string, len(order))
+	for i, m := range order {
+		quoted[i] = strconv.Quote(m)
+	}
+	return "auth_order = [" + strings.Join(quoted, ", ") + "]"
+}
+
+// TestAccAuthResourceRoleLdapGroupRemoval verifies that removing roles from
+// remote_roles (one, then all) clears their ldap-group on the device, that an
+// empty ldap_group is rejected at plan time, and that re-adding a role works
+// afterwards.
+//
+// Safety: uses the "operator" and "user" roles only; baselines for both and the
+// auth order are restored in t.Cleanup.
+func TestAccAuthResourceRoleLdapGroupRemoval(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	client, authBaseline, _ := testAccRoleLdapGroupSandbox(t)
+	order := testAccAuthOrderHCL(authBaseline)
+
+	if err := testAccSetDeviceRoleLdapGroup(client, "user", "cn=original_guests"); err != nil {
+		t.Fatalf("set original user ldap-group: %v", err)
+	}
+	if err := testAccSetDeviceRoleLdapGroup(client, "operator", "cn=original_ops"); err != nil {
+		t.Fatalf("set original operator ldap-group: %v", err)
+	}
+
+	both := fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  %s
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=tf_operators" },
+    { rolename = "user", ldap_group = "cn=tf_guests" },
+  ]
+}
+`, order)
+	operatorOnly := fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  %s
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=tf_operators" },
+  ]
+}
+`, order)
+	emptyGroup := fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  %s
+  remote_roles = [
+    { rolename = "operator", ldap_group = "" },
+  ]
+}
+`, order)
+	noRoles := fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  %s
+}
+`, order)
+
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: tfresource.ComposeTestCheckFunc(
+			testAccCheckAuthDestroyRestoresBaseline(authBaseline),
+			// operator was re-added last, so destroy restores the value it
+			// had when it was re-added (cleared by the previous removal).
+			testAccCheckRoleLdapGroupApplied(map[string]string{"operator": "", "user": ""}),
+		),
+		Steps: []tfresource.TestStep{
+			{
+				Config: both,
+				Check: testAccCheckRoleLdapGroupApplied(map[string]string{
+					"operator": "cn=tf_operators", "user": "cn=tf_guests",
+				}),
+			},
+			// Remove one role: its group is cleared, the other is untouched.
+			{
+				Config: operatorOnly,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "remote_roles.#", "1"),
+					testAccCheckRoleLdapGroupApplied(map[string]string{"operator": "cn=tf_operators", "user": ""}),
+				),
+			},
+			{Config: emptyGroup, PlanOnly: true, ExpectError: regexp.MustCompile(`(?i)string length`)},
+			// Remove every role by dropping remote_roles entirely.
+			{
+				Config: noRoles,
+				Check:  testAccCheckRoleLdapGroupApplied(map[string]string{"operator": "", "user": ""}),
+			},
+			// Re-adding a removed role works and is managed again.
+			{
+				Config: both,
+				Check: testAccCheckRoleLdapGroupApplied(map[string]string{
+					"operator": "cn=tf_operators", "user": "cn=tf_guests",
+				}),
+			},
+			{Config: noRoles},
+		},
+	})
+}
+
+// TestAccAuthResourceRoleLdapGroupImportKeepsUnmanagedRoles verifies that after
+// importing f5os_auth (which lists every role on the device), applying a config
+// that names only "operator" does not clear the ldap-group of roles Terraform
+// never wrote to ("user"), and that destroy restores operator's original group.
+//
+// Safety: uses the "operator" and "user" roles only; baselines for both and the
+// auth order are restored in t.Cleanup.
+func TestAccAuthResourceRoleLdapGroupImportKeepsUnmanagedRoles(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	client, authBaseline, _ := testAccRoleLdapGroupSandbox(t)
+
+	if err := testAccSetDeviceRoleLdapGroup(client, "user", "cn=unmanaged_guests"); err != nil {
+		t.Fatalf("set unmanaged user ldap-group: %v", err)
+	}
+	if err := testAccSetDeviceRoleLdapGroup(client, "operator", "cn=original_ops"); err != nil {
+		t.Fatalf("set original operator ldap-group: %v", err)
+	}
+
+	cfg := fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  %s
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=tf_operators" },
+  ]
+}
+`, testAccAuthOrderHCL(authBaseline))
+
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: tfresource.ComposeTestCheckFunc(
+			testAccCheckAuthDestroyRestoresBaseline(authBaseline),
+			testAccCheckRoleLdapGroupApplied(map[string]string{
+				"operator": "cn=original_ops", "user": "cn=unmanaged_guests",
+			}),
+		),
+		Steps: []tfresource.TestStep{
+			{
+				Config:             cfg,
+				ResourceName:       "f5os_auth.test",
+				ImportState:        true,
+				ImportStateId:      "auth",
+				ImportStatePersist: true,
+			},
+			{
+				Config: cfg,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "remote_roles.#", "1"),
+					testAccCheckRoleLdapGroupApplied(map[string]string{
+						"operator": "cn=tf_operators", "user": "cn=unmanaged_guests",
+					}),
+				),
+			},
+		},
+	})
+}
+
+const testAccAuthResourceRoleLdapGroupConfigRemoved = `
+resource "f5os_auth" "test" {
+  auth_order = ["local", "ldap"]
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=f5_operators" },
+  ]
+}
+`
+
+const testAccAuthResourceRoleLdapGroupConfigOmitted = `
+resource "f5os_auth" "test" {
+  auth_order = ["local", "ldap"]
+
+  remote_roles = [
+    { rolename = "operator" },
+    { rolename = "user" },
+  ]
+}
+`
+
+const testAccAuthResourceRoleLdapGroupConfig = `
+resource "f5os_auth" "test" {
+  auth_order = ["local", "ldap"]
+
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=f5_admins" },
+    { rolename = "user", ldap_group = "cn=f5_guests" },
+  ]
+}
+`
+
+const testAccAuthResourceRoleLdapGroupConfigUpdated = `
+resource "f5os_auth" "test" {
+  auth_order = ["local", "ldap"]
+
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=f5_operators" },
+    { rolename = "user", ldap_group = "cn=f5_guests" },
+  ]
+}
+`
+
+// roleMock is an in-memory F5OS roles endpoint that records role gid and
+// ldap-group the way the device does: PATCH on a role's config container sets
+// leaves, DELETE on a leaf clears it.
+type roleMock struct {
+	gids       map[string]int
+	ldapGroups map[string]string
+	requests   []string
+	bodies     []string
+	// failWrites makes every PATCH and DELETE on a role return 500.
+	failWrites     bool
+	failLDAPDelete bool
+}
+
+func newRoleMock(gids map[string]int, ldapGroups map[string]string) *roleMock {
+	return &roleMock{gids: gids, ldapGroups: ldapGroups}
+}
+
+func (m *roleMock) register() {
+	const roles = "/restconf/data/openconfig-system:system/aaa/authentication/f5-system-aaa:roles"
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/yang-data+json")
+		w.Header().Set("X-Auth-Token", "test-token")
+		_, _ = fmt.Fprintf(w, "%s", loadFixtureString("./fixtures/f5os_auth.json"))
+	})
+	mux.HandleFunc("/restconf/data/openconfig-platform:components/component=platform/state/description", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprintf(w, "%s", loadFixtureString("./fixtures/platform_state.json"))
+	})
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/yang-data+json")
+		_, _ = fmt.Fprint(w, `{"openconfig-system:config":{"authentication-method":["openconfig-aaa-types:LOCAL"]}}`)
+	})
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/config/authentication-method", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc(roles, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/yang-data+json")
+		var entries []string
+		for _, name := range []string{"admin", "operator", "user"} {
+			cfg := fmt.Sprintf(`"rolename": %q, "gid": 9000`, name)
+			if gid := m.gids[name]; gid > 0 {
+				cfg += fmt.Sprintf(`, "remote-gid": %d`, gid)
+			} else {
+				cfg += `, "remote-gid": "-"`
+			}
+			if group := m.ldapGroups[name]; group != "" {
+				cfg += fmt.Sprintf(`, "ldap-group": %q`, group)
+			}
+			entries = append(entries, fmt.Sprintf(`{"rolename": %q, "config": {%s}}`, name, cfg))
+		}
+		_, _ = fmt.Fprintf(w, `{"f5-system-aaa:roles": {"role": [%s]}}`, strings.Join(entries, ","))
+	})
+	mux.HandleFunc(roles+"/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, roles+"/f5-system-aaa:role=")
+		name := strings.SplitN(rest, "/", 2)[0]
+		m.requests = append(m.requests, r.Method+" "+rest)
+		if (m.failWrites && (r.Method == "PATCH" || r.Method == "DELETE")) ||
+			(m.failLDAPDelete && r.Method == "DELETE" && strings.HasSuffix(r.URL.Path, "ldap-group")) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		switch r.Method {
+		case "PATCH":
+			var payload struct {
+				Config struct {
+					GID       *int64  `json:"f5-system-aaa:remote-gid"`
+					LdapGroup *string `json:"f5-system-aaa:ldap-group"`
+				} `json:"f5-system-aaa:config"`
+			}
+			raw, _ := io.ReadAll(r.Body)
+			m.bodies = append(m.bodies, string(raw))
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if payload.Config.GID != nil {
+				m.gids[name] = int(*payload.Config.GID)
+			}
+			if payload.Config.LdapGroup != nil {
+				m.ldapGroups[name] = *payload.Config.LdapGroup
+			}
+		case "DELETE":
+			switch {
+			case strings.HasSuffix(r.URL.Path, "ldap-group"):
+				delete(m.ldapGroups, name)
+			case strings.HasSuffix(r.URL.Path, "remote-gid"):
+				delete(m.gids, name)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+type testRolePrivateState map[string][]byte
+
+func (s testRolePrivateState) GetKey(_ context.Context, key string) ([]byte, diag.Diagnostics) {
+	return s[key], nil
+}
+
+func (s testRolePrivateState) SetKey(_ context.Context, key string, value []byte) diag.Diagnostics {
+	s[key] = value
+	return nil
+}
+
+type legacyRoleProvider struct{ *F5osProvider }
+
+func (p *legacyRoleProvider) Resources(context.Context) []func() resource.Resource {
+	return []func() resource.Resource{
+		func() resource.Resource { return &legacyRoleAuthResource{AuthResource: &AuthResource{}} },
+	}
+}
+
+type legacyRoleAuthResource struct{ *AuthResource }
+
+func (r *legacyRoleAuthResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	r.AuthResource.Create(ctx, req, resp)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyOriginalRoleLdapGroups, []byte(`{}`))...)
+	}
+}
+
+func TestUnitAuthResourceRoleLdapGroupLegacyUpgradeLifecycle(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{"operator": 9050}, map[string]string{"operator": "cn=original"})
+	m.register()
+	defer teardown()
+	oldProvider := map[string]func() (tfprotov6.ProviderServer, error){
+		"f5os": providerserver.NewProtocol6WithError(&legacyRoleProvider{F5osProvider: &F5osProvider{version: "legacy"}}),
+	}
+	const before = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "operator", remote_gid = 9999 }]
+}`
+	const after = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "operator", remote_gid = 9999, ldap_group = "cn=changed" }]
+}`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest: true,
+		CheckDestroy: func(*terraform.State) error {
+			if m.gids["operator"] != 9050 || m.ldapGroups["operator"] != "cn=original" {
+				return fmt.Errorf("restored operator: gid=%d, group=%q", m.gids["operator"], m.ldapGroups["operator"])
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{
+			{Config: before, ProtoV6ProviderFactories: oldProvider},
+			{
+				Config:                   after,
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Check: func(*terraform.State) error {
+					if m.ldapGroups["operator"] != "cn=changed" {
+						return fmt.Errorf("operator group was not updated")
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestUnitAuthResourceRoleLdapGroupLegacySnapshot(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{"operator": 9999}, map[string]string{"operator": "cn=original"})
+	m.register()
+	defer teardown()
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	private := testRolePrivateState{privateKeyOriginalRoleGIDs: []byte(`{"operator":9050}`)}
+	auth := &AuthResource{client: client}
+	roles := []authRemoteRoleModel{{Rolename: types.StringValue("operator")}}
+	if diags := auth.ensureRoleGIDsSnapshotted(context.Background(), private, private, roles, nil); diags.HasError() {
+		t.Fatalf("snapshot: %v", diags)
+	}
+	var gids map[string]int
+	var groups map[string]string
+	if err := json.Unmarshal(private[privateKeyOriginalRoleGIDs], &gids); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(private[privateKeyOriginalRoleLdapGroups], &groups); err != nil {
+		t.Fatal(err)
+	}
+	if gids["operator"] != 9050 || groups["operator"] != "cn=original" {
+		t.Fatalf("snapshots = %v, %v", gids, groups)
+	}
+	changed := "cn=changed"
+	if err := auth.updateRoleConfig(context.Background(), "operator", nil, &changed); err != nil {
+		t.Fatal(err)
+	}
+	auth.restoreRoleLdapGroups(context.Background(), groups)
+	if got := m.ldapGroups["operator"]; got != "cn=original" {
+		t.Fatalf("restored group = %q, want original", got)
+	}
+}
+
+func TestUnitAuthResourceRoleLdapGroupEmptyValidation(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{})
+	m.register()
+	defer teardown()
+	config := func(group string) string {
+		return fmt.Sprintf(`resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "operator", ldap_group = %q }]
+}`, group)
+	}
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{Config: config(""), ExpectError: regexp.MustCompile(`(?i)string length`)},
+			{Config: config("cn=valid")},
+			{Config: config(""), ExpectError: regexp.MustCompile(`(?i)string length`)},
+			{Config: config("cn=valid")},
+		},
+	})
+}
+
+func TestUnitAuthResourceRoleLdapGroupRemovedAndReadded(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{"user": 9050}, map[string]string{"user": "cn=original"})
+	m.register()
+	defer teardown()
+	const both = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=operators" },
+    { rolename = "user", ldap_group = "cn=users" },
+  ]
+}`
+	const operator = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "operator", ldap_group = "cn=operators" }]
+}`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if got := m.ldapGroups["user"]; got != "cn=external" {
+				return fmt.Errorf("re-added user's restored group = %q, want cn=external", got)
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{
+			{Config: both},
+			{
+				Config: operator,
+				Check: func(*terraform.State) error {
+					if m.ldapGroups["user"] != "" || m.ldapGroups["operator"] != "cn=operators" {
+						return fmt.Errorf("groups after removal: %v", m.ldapGroups)
+					}
+					if m.gids["user"] != 9050 {
+						return fmt.Errorf("removal changed user's remote GID")
+					}
+					return nil
+				},
+			},
+			{
+				PreConfig: func() { m.ldapGroups["user"] = "cn=external" },
+				Config:    both,
+			},
+		},
+	})
+}
+
+func TestUnitAuthResourceRoleLdapGroupRemoveAll(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		roles string
+	}{
+		{"empty", "remote_roles = []"},
+		{"omitted", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccPreUnitCheck(t)
+			setupMockPlatformVersion(mux, "2.0.0")
+			m := newRoleMock(map[string]int{}, map[string]string{"user": "cn=original"})
+			m.register()
+			defer teardown()
+			const initial = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "user", ldap_group = "cn=users" }]
+}`
+			next := fmt.Sprintf(`resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  %s
+}`, tc.roles)
+			tfresource.Test(t, tfresource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy: func(*terraform.State) error {
+					if got := m.ldapGroups["user"]; got != "cn=external" {
+						return fmt.Errorf("removed user's group after destroy = %q", got)
+					}
+					return nil
+				},
+				Steps: []tfresource.TestStep{
+					{Config: initial},
+					{
+						Config: next,
+						Check: func(*terraform.State) error {
+							if got := m.ldapGroups["user"]; got != "" {
+								return fmt.Errorf("removed user's group = %q", got)
+							}
+							m.ldapGroups["user"] = "cn=external"
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
+}
+
+// After import, state lists every device role. The first apply must not clear
+// the ldap-group of roles Terraform never wrote.
+func TestUnitAuthResourceRoleLdapGroupImportKeepsUnmanagedRoles(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{"admin": "cn=admins", "user": "cn=users"})
+	m.register()
+	setupMock2_0_0LoginPolicy(mux)
+	setupMock2_0_0PasswordPolicy(mux)
+	setupMock2_0_0LdapObjectClasses(mux, false)
+	defer teardown()
+	const cfg = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "operator", ldap_group = "cn=ops" }]
+}`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config:             cfg,
+				ResourceName:       "f5os_auth.test",
+				ImportState:        true,
+				ImportStateId:      "f5os-auth",
+				ImportStatePersist: true,
+			},
+			{
+				Config: cfg,
+				Check: func(*terraform.State) error {
+					for role, want := range map[string]string{"admin": "cn=admins", "user": "cn=users", "operator": "cn=ops"} {
+						if got := m.ldapGroups[role]; got != want {
+							return fmt.Errorf("%s ldap-group = %q, want %q", role, got, want)
+						}
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestUnitAuthResourceRoleLdapGroupRemoveFailure(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{})
+	m.register()
+	defer teardown()
+	const initial = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "user", ldap_group = "cn=users" }]
+}`
+	const removed = `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = []
+}`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{Config: initial},
+			{
+				PreConfig:   func() { m.failLDAPDelete = true },
+				Config:      removed,
+				ExpectError: regexp.MustCompile(`Failed to clear removed role LDAP group`),
+			},
+			{
+				PreConfig: func() { m.failLDAPDelete = false },
+				Config:    removed,
+				Check: func(*terraform.State) error {
+					if got := m.ldapGroups["user"]; got != "" {
+						return fmt.Errorf("user's group after retry = %q", got)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestUnitAuthResourceRoleLdapGroupRestoreSkipsAbsent(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{})
+	m.register()
+	defer teardown()
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&AuthResource{client: client}).restoreRoleLdapGroups(context.Background(), map[string]string{"operator": ""})
+	if slices.Contains(m.requests, "DELETE operator/f5-system-aaa:config/f5-system-aaa:ldap-group") {
+		t.Fatal("attempted to delete an already absent LDAP group")
+	}
+}
+
+func TestUnitAuthResourceRoleLdapGroupOmittedRestoresOriginal(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{"operator": "cn=original"})
+	m.register()
+	defer teardown()
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if got := m.ldapGroups["operator"]; got != "cn=original" {
+				return fmt.Errorf("operator group after destroy = %q", got)
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{{
+			Config: `resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "operator" }]
+}`,
+			Check: func(*terraform.State) error {
+				if got := m.ldapGroups["operator"]; got != "cn=original" {
+					return fmt.Errorf("omitted group changed to %q during create", got)
+				}
+				m.ldapGroups["operator"] = "cn=external"
+				return nil
+			},
+		}},
+	})
+}
+
+// TestUnitSetRoleConfigWithLdapGroup verifies the wire payloads of the role
+// client calls: ldap-group is sent when given, omitted when nil, and cleared
+// with a DELETE on the leaf.
+func TestUnitSetRoleConfigWithLdapGroup(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{})
+	m.register()
+	defer teardown()
+
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	group := "cn=f5_admins"
+	gid := int64(9050)
+	if err := client.SetRoleConfigWithLdapGroup("operator", &gid, &group); err != nil {
+		t.Fatalf("SetRoleConfigWithLdapGroup failed: %v", err)
+	}
+	if err := client.SetRoleConfig("user", &gid); err != nil {
+		t.Fatalf("SetRoleConfig failed: %v", err)
+	}
+	if err := client.SetRoleConfigWithLdapGroup("admin", nil, &group); err != nil {
+		t.Fatalf("SetRoleConfigWithLdapGroup(no gid) failed: %v", err)
+	}
+
+	wantBodies := []string{
+		`{"f5-system-aaa:config":{"f5-system-aaa:rolename":"operator","f5-system-aaa:remote-gid":9050,"f5-system-aaa:ldap-group":"cn=f5_admins"}}`,
+		`{"f5-system-aaa:config":{"f5-system-aaa:rolename":"user","f5-system-aaa:remote-gid":9050}}`,
+		`{"f5-system-aaa:config":{"f5-system-aaa:rolename":"admin","f5-system-aaa:ldap-group":"cn=f5_admins"}}`,
+	}
+	if !slices.Equal(m.bodies, wantBodies) {
+		t.Errorf("bodies =\n%v\nwant\n%v", m.bodies, wantBodies)
+	}
+
+	details, err := client.GetRoleDetails()
+	if err != nil {
+		t.Fatalf("GetRoleDetails failed: %v", err)
+	}
+	if got := details["operator"]; got.RemoteGID != 9050 || got.LdapGroup != "cn=f5_admins" {
+		t.Errorf("operator details = %+v", got)
+	}
+	if got := details["user"]; got.RemoteGID != 9050 || got.LdapGroup != "" {
+		t.Errorf("user details = %+v (ldap-group must read as unset)", got)
+	}
+	roles, err := client.GetRoles()
+	if err != nil || roles["operator"] != 9050 {
+		t.Errorf("GetRoles = %v, %v; want operator 9050", roles, err)
+	}
+
+	if err := client.ClearRoleLdapGroup("operator"); err != nil {
+		t.Fatalf("ClearRoleLdapGroup failed: %v", err)
+	}
+	if !slices.Contains(m.requests, "DELETE operator/f5-system-aaa:config/f5-system-aaa:ldap-group") {
+		t.Errorf("expected DELETE on the ldap-group leaf, got %v", m.requests)
+	}
+	if _, still := m.ldapGroups["operator"]; still {
+		t.Errorf("ldap-group not cleared on the mock device")
+	}
+}
+
+// TestUnitAuthResourceRoleLdapGroupLifecycle runs ldap_group through create,
+// update and destroy against the role mock: it must be sent, read back into
+// state, and restored (to a prior value, or cleared if none) on destroy.
+func TestUnitAuthResourceRoleLdapGroupLifecycle(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{"operator": 9050}, map[string]string{"user": "cn=original_guests"})
+	m.register()
+	defer teardown()
+
+	cfg := func(operatorGroup string) string {
+		return fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [
+    { rolename = "operator", ldap_group = %q },
+    { rolename = "user", ldap_group = "cn=f5_guests" },
+  ]
+}
+`, operatorGroup)
+	}
+	nested := func(role, group string) tfresource.TestCheckFunc {
+		return tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+			"rolename": role, "ldap_group": group,
+		})
+	}
+
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if got := m.ldapGroups["user"]; got != "cn=original_guests" {
+				return fmt.Errorf("user ldap-group after destroy = %q, want original", got)
+			}
+			if got, set := m.ldapGroups["operator"]; set {
+				return fmt.Errorf("operator ldap-group after destroy = %q, want it cleared", got)
+			}
+			if got := m.gids["operator"]; got != 9050 {
+				return fmt.Errorf("operator remote-gid after destroy = %d, want 9050", got)
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{
+			{
+				Config: cfg("cn=f5_admins"),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					nested("operator", "cn=f5_admins"),
+					nested("user", "cn=f5_guests"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "remote_roles.#", "2"),
+					func(*terraform.State) error {
+						if m.ldapGroups["operator"] != "cn=f5_admins" || m.ldapGroups["user"] != "cn=f5_guests" {
+							return fmt.Errorf("device ldap groups = %v", m.ldapGroups)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: cfg("cn=f5_operators"),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					nested("operator", "cn=f5_operators"),
+					func(*terraform.State) error {
+						if m.ldapGroups["operator"] != "cn=f5_operators" {
+							return fmt.Errorf("device operator ldap-group = %q", m.ldapGroups["operator"])
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// TestUnitAuthResourceRoleLdapGroupAddedRoleRestored verifies that a role
+// added to remote_roles after the initial create gets its pre-existing
+// ldap-group snapshotted before it is overwritten, and restored on destroy.
+func TestUnitAuthResourceRoleLdapGroupAddedRoleRestored(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{"user": "cn=original_guests"})
+	m.register()
+	defer teardown()
+
+	oneRole := `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=f5_operators" },
+  ]
+}
+`
+	twoRoles := `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [
+    { rolename = "operator", ldap_group = "cn=f5_operators" },
+    { rolename = "user", ldap_group = "cn=f5_guests" },
+  ]
+}
+`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if got := m.ldapGroups["user"]; got != "cn=original_guests" {
+				return fmt.Errorf("user ldap-group after destroy = %q, want the value it had before it was added", got)
+			}
+			if got, set := m.ldapGroups["operator"]; set {
+				return fmt.Errorf("operator ldap-group after destroy = %q, want it cleared", got)
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{
+			{
+				Config: oneRole,
+				Check: func(*terraform.State) error {
+					if m.ldapGroups["user"] != "cn=original_guests" {
+						return fmt.Errorf("user must be untouched until it is added to the config, got %q", m.ldapGroups["user"])
+					}
+					return nil
+				},
+			},
+			{
+				Config: twoRoles,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckTypeSetElemNestedAttrs("f5os_auth.test", "remote_roles.*", map[string]string{
+						"rolename": "user", "ldap_group": "cn=f5_guests",
+					}),
+					func(*terraform.State) error {
+						if m.ldapGroups["user"] != "cn=f5_guests" {
+							return fmt.Errorf("device user ldap-group = %q, want cn=f5_guests", m.ldapGroups["user"])
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// TestUnitAuthResourceRoleLdapGroupRestoreFailureDoesNotBlockDestroy verifies
+// that failures while restoring role ldap groups are logged but do not fail
+// the destroy (matching the existing role GID restore behavior).
+func TestUnitAuthResourceRoleLdapGroupRestoreFailureDoesNotBlockDestroy(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	m := newRoleMock(map[string]int{}, map[string]string{"user": "cn=original_guests"})
+	m.register()
+	defer teardown()
+
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			// The restore was attempted, failed, and left the managed value.
+			if !slices.Contains(m.requests, "PATCH user") && !slices.ContainsFunc(m.requests, func(r string) bool {
+				return strings.HasPrefix(r, "PATCH user/")
+			}) {
+				return fmt.Errorf("expected a restore attempt for user, requests: %v", m.requests)
+			}
+			if got := m.ldapGroups["user"]; got != "cn=f5_guests" {
+				return fmt.Errorf("user ldap-group = %q; the injected failure should have left the managed value", got)
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{
+			{
+				Config: `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [
+    { rolename = "user", ldap_group = "cn=f5_guests" },
+  ]
+}
+`,
+				// Writes start failing only after the apply, so destroy's restore fails.
+				Check: func(*terraform.State) error {
+					m.failWrites = true
+					return nil
+				},
+			},
+		},
+	})
+}
 
 // ---------------------------------------------------------------------------
 // Password Policy Unit Tests
@@ -4335,6 +5512,14 @@ resource "f5os_auth" "test" {
 // reported to the provider is controlled by the caller via
 // setupMockPlatformVersion.
 func setupLdapMock(t *testing.T, currentLdap map[string]interface{}) {
+	setupLdapMockWithDeleteFailure(t, currentLdap, nil)
+}
+
+func setupLdapMockWithDeleteFailure(t *testing.T, currentLdap map[string]interface{}, failDelete func(string) bool) {
+	setupLdapMockWithFailures(t, currentLdap, failDelete, nil)
+}
+
+func setupLdapMockWithFailures(t *testing.T, currentLdap map[string]interface{}, failDelete func(string) bool, failAuth func(*http.Request) bool) {
 	t.Helper()
 
 	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa", func(w http.ResponseWriter, r *http.Request) {
@@ -4352,6 +5537,10 @@ func setupLdapMock(t *testing.T, currentLdap map[string]interface{}) {
 		_, _ = fmt.Fprint(w, `{"openconfig-system:config":{"authentication-method":["openconfig-aaa-types:LOCAL"]}}`)
 	})
 	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/config/authentication-method", func(w http.ResponseWriter, r *http.Request) {
+		if failAuth != nil && failAuth(r) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap", func(w http.ResponseWriter, r *http.Request) {
@@ -4380,7 +5569,11 @@ func setupLdapMock(t *testing.T, currentLdap map[string]interface{}) {
 	// The client writes each object-class leaf-list to its own resource path
 	// with PUT (replace semantics), or DELETE to clear it. Mirror that here so
 	// the mock state reflects the same replace behavior the device exhibits.
-	for _, leaf := range []string{"user-object-class", "group-object-class"} {
+	for _, leaf := range []string{
+		"base", "user-object-class", "group-object-class", "binddn", "bindpw",
+		"bind_timelimit", "timelimit", "idle_timelimit", "ldap_version",
+		"ssl", "chase-referrals", "active_directory", "unix_attributes", "ignore-case",
+	} {
 		leaf := leaf
 		mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap/"+leaf, func(w http.ResponseWriter, r *http.Request) {
 			switch r.Method {
@@ -4395,6 +5588,10 @@ func setupLdapMock(t *testing.T, currentLdap map[string]interface{}) {
 				}
 				w.WriteHeader(http.StatusNoContent)
 			case "DELETE":
+				if failDelete != nil && failDelete(leaf) {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
 				delete(currentLdap, leaf)
 				w.WriteHeader(http.StatusNoContent)
 			default:
@@ -4511,7 +5708,7 @@ func setupLdapDriftMock(t *testing.T, drift *map[string]interface{}) {
 
 	// Accept the client's per-leaf PUT/DELETE writes but do not persist: the
 	// caller drives GET state via *drift to simulate out-of-band eviction.
-	for _, leaf := range []string{"user-object-class", "group-object-class"} {
+	for _, leaf := range []string{"base", "user-object-class", "group-object-class"} {
 		mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap/"+leaf, func(w http.ResponseWriter, r *http.Request) {
 			switch r.Method {
 			case "PUT", "DELETE":
@@ -4532,19 +5729,19 @@ func TestUnitAuthResourceLdapAllFields(t *testing.T) {
 
 	// Initial LDAP state from device
 	currentLdap := map[string]interface{}{
-		"base-dn":           "dc=example,dc=com",
-		"bind-dn":           "cn=admin,dc=example,dc=com",
-		"bind-timelimit":    30.0,
-		"timelimit":         60.0,
-		"idle-timelimit":    300.0,
-		"ldap-version":      3.0,
-		"chase-referrals":   true,
-		"ssl":               false,
-		"active-directory":  false,
-		"user-object-class": []interface{}{"posixAccount"},
+		"base-dn":            "dc=example,dc=com",
+		"bind-dn":            "cn=admin,dc=example,dc=com",
+		"bind-timelimit":     30.0,
+		"timelimit":          60.0,
+		"idle-timelimit":     300.0,
+		"ldap-version":       3.0,
+		"chase-referrals":    true,
+		"ssl":                false,
+		"active-directory":   false,
+		"user-object-class":  []interface{}{"posixAccount"},
 		"group-object-class": []interface{}{"posixGroup"},
-		"unix-attributes":   true,
-		"ignore-case":       false,
+		"unix-attributes":    true,
+		"ignore-case":        false,
 	}
 
 	setupLdapMock(t, currentLdap)
@@ -4742,6 +5939,19 @@ resource "f5os_auth" "test" {
 				),
 			},
 			{
+				// An entry added out-of-band is drift too: Terraform's config is
+				// the source of truth, so the plan must be non-empty.
+				PreConfig: func() {
+					drift = map[string]interface{}{
+						"user-object-class":  []interface{}{"posixAccount", "inetOrgPerson"},
+						"group-object-class": []interface{}{"posixGroup"},
+					}
+				},
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
 				// Simulate out-of-band eviction before the refresh: the device
 				// now returns empty leaf-lists. The refresh Read must surface
 				// this as a diff, so the plan is non-empty. With the old guard
@@ -4752,6 +5962,412 @@ resource "f5os_auth" "test" {
 				Config:             cfg,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+func TestUnitAuthResourceLdapScalarDrift(t *testing.T) {
+	const base = "dc=example,dc=com"
+	const bind = "cn=admin,dc=example,dc=com"
+	const cfg = `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  ldap = {
+    base_dn = "dc=example,dc=com"
+    bind_dn = "cn=admin,dc=example,dc=com"
+  }
+}
+`
+	for _, tc := range []struct {
+		name  string
+		drift func(map[string]interface{})
+	}{
+		{"extra base", func(device map[string]interface{}) {
+			device["base"] = []interface{}{base, "dc=stale,dc=com"}
+		}},
+		{"removed base", func(device map[string]interface{}) { delete(device, "base") }},
+		{"removed bind DN", func(device map[string]interface{}) { delete(device, "binddn") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccPreUnitCheck(t)
+			setupMockPlatformVersion(mux, "2.0.0")
+			device := map[string]interface{}{}
+			setupLdapMock(t, device)
+			defer teardown()
+
+			tfresource.Test(t, tfresource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []tfresource.TestStep{
+					{Config: cfg},
+					{
+						PreConfig:          func() { tc.drift(device) },
+						Config:             cfg,
+						PlanOnly:           true,
+						ExpectNonEmptyPlan: true,
+					},
+					{
+						Config: cfg,
+						Check: func(_ *terraform.State) error {
+							if !reflect.DeepEqual(device["base"], []interface{}{base}) || device["binddn"] != bind {
+								return fmt.Errorf("LDAP drift not repaired: base=%v binddn=%v", device["base"], device["binddn"])
+							}
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
+}
+
+func TestUnitAuthResourceLdapBlockRemovalRetry(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	device := map[string]interface{}{"timelimit": float64(77)}
+	failDelete := false
+	setupLdapMockWithDeleteFailure(t, device, func(leaf string) bool {
+		return failDelete && leaf == "binddn"
+	})
+	defer teardown()
+
+	const withLdap = `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  ldap = {
+    base_dn = "dc=example,dc=com"
+    bind_dn = "cn=admin,dc=example,dc=com"
+    bind_pw = "test-password"
+    bind_timeout = 20
+    user_object_class = ["person"]
+  }
+}
+`
+	const withoutLdap = `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+}
+`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{Config: withLdap},
+			{
+				PreConfig:   func() { failDelete = true },
+				Config:      withoutLdap,
+				ExpectError: regexp.MustCompile(`Failed to reset LDAP configuration`),
+			},
+			{
+				PreConfig: func() {
+					failDelete = false
+					if _, ok := device["base"]; ok {
+						t.Error("base was not reset before the failed bind DN reset")
+					}
+					if device["binddn"] != "cn=admin,dc=example,dc=com" {
+						t.Error("bind DN changed despite the failed reset")
+					}
+				},
+				Config: withoutLdap,
+				Check: func(_ *terraform.State) error {
+					client, err := newTestClientFromEnv()
+					if err != nil {
+						return err
+					}
+					got, err := client.GetLdapConfig()
+					if err != nil {
+						return err
+					}
+					if got.BaseDN != nil || got.BindDN != nil || got.BindPW != nil ||
+						got.BindTimelimit != nil || got.UserObjectClass != nil {
+						return fmt.Errorf("managed LDAP fields remain on device after removing the block")
+					}
+					if got.Timelimit != float64(77) {
+						return fmt.Errorf("removing the LDAP block changed an unmanaged field")
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestUnitAuthResourceLdapDestroyResetsManagedFields(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	device := map[string]interface{}{"timelimit": float64(77)}
+	setupLdapMockWithDeleteFailure(t, device, func(leaf string) bool {
+		return (leaf == "user-object-class" || leaf == "group-object-class") && device["active_directory"] == true
+	})
+	defer teardown()
+
+	const config = `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  ldap = {
+    base_dn = "dc=example,dc=com"
+    bind_dn = "cn=admin,dc=example,dc=com"
+    bind_pw = "test-password"
+    bind_timeout = 20
+    idle_timeout = 30
+    ldap_version = 3
+    ssl = true
+    chase_referrals = true
+    active_directory = true
+    unix_attributes = true
+    ignore_case = true
+    user_object_class = ["person"]
+    group_object_class = ["groupOfNames"]
+  }
+}
+`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(_ *terraform.State) error {
+			client, err := newTestClientFromEnv()
+			if err != nil {
+				return err
+			}
+			got, err := client.GetLdapConfig()
+			if err != nil {
+				return err
+			}
+			if got.BaseDN != nil || got.BindDN != nil || got.BindPW != nil ||
+				got.BindTimelimit != nil || got.IdleTimelimit != nil || got.LDAPVersion != nil ||
+				got.SSL != nil || got.ChaseReferrals != nil || got.ActiveDirectory != nil ||
+				got.UnixAttributes != nil || got.IgnoreCase != nil ||
+				got.UserObjectClass != nil || got.GroupObjectClass != nil {
+				return fmt.Errorf("managed LDAP fields remain on device after destroy")
+			}
+			if got.Timelimit != float64(77) {
+				return fmt.Errorf("destroy changed an unmanaged LDAP field")
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{{Config: config}},
+	})
+}
+
+func TestUnitAuthResourceLdapDestroyRetry(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	device := map[string]interface{}{}
+	attempts := 0
+	setupLdapMockWithDeleteFailure(t, device, func(leaf string) bool {
+		if leaf == "binddn" {
+			attempts++
+			return attempts <= 6
+		}
+		return false
+	})
+	defer teardown()
+
+	const config = `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  ldap = {
+    base_dn = "dc=example,dc=com"
+    bind_dn = "cn=admin,dc=example,dc=com"
+  }
+}
+`
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(_ *terraform.State) error {
+			if _, ok := device["base"]; ok {
+				return fmt.Errorf("LDAP base remains after retry")
+			}
+			if _, ok := device["binddn"]; ok {
+				return fmt.Errorf("LDAP bind DN remains after retry")
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{
+			{Config: config},
+			{
+				Config:      config,
+				Destroy:     true,
+				ExpectError: regexp.MustCompile(`Failed to reset LDAP configuration`),
+			},
+			{
+				PreConfig: func() {
+					if _, ok := device["base"]; ok {
+						t.Error("base was not reset before the failed bind DN reset")
+					}
+					if device["binddn"] != "cn=admin,dc=example,dc=com" {
+						t.Error("bind DN changed despite the failed reset")
+					}
+				},
+				Config:  config,
+				Destroy: true,
+			},
+		},
+	})
+}
+
+func TestUnitAuthResourceLdapDestroyIndependentCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failAuth    bool
+		expectError string
+	}{
+		{"LDAP failure", false, `Failed to reset LDAP configuration`},
+		{"LDAP and auth order failures", true, `(?s)Failed to reset LDAP configuration.*Failed to clean up auth_order during destroy`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccPreUnitCheck(t)
+			setupMockPlatformVersion(mux, "2.0.0")
+			device := map[string]interface{}{}
+			failCleanup := false
+			authAttempts := 0
+			authRestores := 0
+			setupLdapMockWithFailures(t, device, func(leaf string) bool {
+				return failCleanup && leaf == "binddn"
+			}, func(r *http.Request) bool {
+				if failCleanup {
+					authAttempts++
+					if r.Method == http.MethodPut {
+						var payload struct {
+							Methods []string `json:"openconfig-system:authentication-method"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+							t.Errorf("decode restored authentication order: %v", err)
+						} else if !reflect.DeepEqual(payload.Methods, []string{"openconfig-aaa-types:LOCAL"}) {
+							t.Errorf("incorrect restored authentication order: %v", payload.Methods)
+						}
+						if !tc.failAuth {
+							authRestores++
+						}
+					}
+					return tc.failAuth
+				}
+				return false
+			})
+
+			operatorGID := 0
+			mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/f5-system-aaa:roles", func(w http.ResponseWriter, r *http.Request) {
+				gid := `"-"`
+				if operatorGID != 0 {
+					gid = strconv.Itoa(operatorGID)
+				}
+				w.Header().Set("Content-Type", "application/yang-data+json")
+				_, _ = fmt.Fprintf(w, `{"f5-system-aaa:roles":{"role":[{"rolename":"operator","config":{"rolename":"operator","gid":9001,"remote-gid":%s}}]}}`, gid)
+			})
+			mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/f5-system-aaa:roles/", func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPatch:
+					var payload struct {
+						Config struct {
+							GID *int64 `json:"f5-system-aaa:remote-gid"`
+						} `json:"f5-system-aaa:config"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Config.GID == nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					operatorGID = int(*payload.Config.GID)
+				case http.MethodDelete:
+					operatorGID = 0
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			defer teardown()
+
+			const config = `
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  remote_roles = [{ rolename = "operator", remote_gid = 9999 }]
+  ldap = { bind_dn = "cn=admin,dc=example,dc=com" }
+}
+`
+			tfresource.Test(t, tfresource.TestCase{
+				IsUnitTest:               true,
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []tfresource.TestStep{
+					{Config: config},
+					{
+						PreConfig:   func() { failCleanup = true },
+						Config:      config,
+						Destroy:     true,
+						ExpectError: regexp.MustCompile(tc.expectError),
+					},
+					{
+						PreConfig: func() {
+							failCleanup = false
+							if authAttempts == 0 {
+								t.Error("auth order cleanup was not attempted after LDAP reset failed")
+							}
+							if !tc.failAuth && authRestores == 0 {
+								t.Error("original authentication order was not restored after LDAP reset failed")
+							}
+							if operatorGID != 0 {
+								t.Errorf("role GID was not restored after cleanup failed: %d", operatorGID)
+							}
+						},
+						Config:  config,
+						Destroy: true,
+					},
+				},
+			})
+		})
+	}
+}
+
+func TestUnitAuthResourceLdapEmptyDNValidation(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	device := map[string]interface{}{}
+	setupLdapMock(t, device)
+	defer teardown()
+
+	config := func(base, bind string) string {
+		return fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  ldap = {
+    base_dn = %s
+    bind_dn = %s
+  }
+}
+`, base, bind)
+	}
+	const base = `"dc=example,dc=com"`
+	const bind = `"cn=admin,dc=example,dc=com"`
+	emptyBase := tfresource.TestStep{
+		Config:      config(`""`, bind),
+		ExpectError: regexp.MustCompile(`(?s)ldap\.base_dn.*string length must be at least 1`),
+	}
+	emptyBind := tfresource.TestStep{
+		Config:      config(base, `""`),
+		ExpectError: regexp.MustCompile(`(?s)ldap\.bind_dn.*string length must be at least 1`),
+	}
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			emptyBase,
+			emptyBind,
+			{Config: config(base, bind)},
+			emptyBase,
+			emptyBind,
+			{
+				PreConfig: func() {
+					if !reflect.DeepEqual(device["base"], []interface{}{"dc=example,dc=com"}) ||
+						device["binddn"] != "cn=admin,dc=example,dc=com" {
+						t.Fatal("invalid update changed LDAP device configuration")
+					}
+				},
+				Config: config(base, bind),
+			},
+			{
+				Config: config("null", "null"),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckNoResourceAttr("f5os_auth.test", "ldap.base_dn"),
+					tfresource.TestCheckNoResourceAttr("f5os_auth.test", "ldap.bind_dn"),
+				),
 			},
 		},
 	})
@@ -4827,9 +6443,223 @@ func TestUnitLdapConfigToModel(t *testing.T) {
 	}
 }
 
+// TestUnitLdapBaseDNAndSSLMapping covers the device value shapes the provider
+// must translate: base as a leaf-list (or bare string) and ssl as an enum.
+func TestUnitLdapBaseDNAndSSLMapping(t *testing.T) {
+	ctx := context.Background()
+
+	baseCases := []struct {
+		name    string
+		in      interface{}
+		want    string
+		wantErr bool
+	}{
+		{"nil", nil, "", false},
+		{"string", "dc=a,dc=com", "dc=a,dc=com", false},
+		{"interface list", []interface{}{"dc=a,dc=com"}, "dc=a,dc=com", false},
+		{"multiple interface entries", []interface{}{"dc=a,dc=com", "dc=b,dc=com"}, `["dc=a,dc=com" "dc=b,dc=com"]`, false},
+		{"string list", []string{"dc=a,dc=com"}, "dc=a,dc=com", false},
+		{"multiple string entries", []string{"dc=a,dc=com", "dc=b,dc=com"}, `["dc=a,dc=com" "dc=b,dc=com"]`, false},
+		{"empty list", []interface{}{}, "", false},
+		{"non-string list entry", []interface{}{42}, "", true},
+		{"unexpected type", 42, "", true},
+	}
+	for _, tc := range baseCases {
+		got, err := ldapBaseDN(tc.in)
+		if got != tc.want || (err != nil) != tc.wantErr {
+			t.Errorf("ldapBaseDN(%s) = %q, %v; want %q, error %v", tc.name, got, err, tc.want, tc.wantErr)
+		}
+	}
+	if _, diags := ldapConfigToModel(ctx, &f5os.LdapConfig{BaseDN: []interface{}{"dc=a,dc=com", 42}}); !diags.HasError() {
+		t.Error("expected a diagnostic for an invalid LDAP base entry")
+	}
+
+	sslCases := []struct {
+		name   string
+		in     interface{}
+		isNull bool
+		want   bool
+	}{
+		{"on", "on", false, true},
+		{"off", "off", false, false},
+		{"start_tls", "start_tls", false, true},
+		{"legacy bool", true, false, true},
+		{"absent", nil, true, false},
+	}
+	for _, tc := range sslCases {
+		model, diags := ldapConfigToModel(ctx, &f5os.LdapConfig{SSL: tc.in})
+		if diags.HasError() {
+			t.Fatalf("%s: unexpected diagnostics: %v", tc.name, diags)
+		}
+		if model.SSL.IsNull() != tc.isNull || (!tc.isNull && model.SSL.ValueBool() != tc.want) {
+			t.Errorf("ssl %s: got null=%v value=%v, want null=%v value=%v", tc.name, model.SSL.IsNull(), model.SSL.ValueBool(), tc.isNull, tc.want)
+		}
+	}
+
+	// Writing: the bool attribute becomes the device enum.
+	for _, tc := range []struct {
+		in   types.Bool
+		want interface{}
+	}{
+		{types.BoolValue(true), "on"},
+		{types.BoolValue(false), "off"},
+		{types.BoolNull(), nil},
+	} {
+		lc := ldapConfigModel{
+			BaseDN: types.StringNull(), BindDN: types.StringNull(), BindPW: types.StringNull(),
+			BindTimeout: types.Int64Null(), ReadTimeout: types.Int64Null(), IdleTimeout: types.Int64Null(),
+			LDAPVersion: types.Int64Null(), ChaseReferrals: types.BoolNull(), SSL: tc.in,
+			ActiveDirectory: types.BoolNull(), UserObjectClass: types.ListNull(types.StringType),
+			GroupObjectClass: types.ListNull(types.StringType), UnixAttributes: types.BoolNull(), IgnoreCase: types.BoolNull(),
+		}
+		cfg, diags := ldapModelToConfig(ctx, &lc)
+		if diags.HasError() {
+			t.Fatalf("unexpected diagnostics: %v", diags)
+		}
+		if cfg.SSL != tc.want {
+			t.Errorf("ssl %v sent as %v, want %v", tc.in, cfg.SSL, tc.want)
+		}
+	}
+}
+
+// ldapRequestRecorder registers handlers for the ldap container and its
+// leaves on the shared mux and records every write the client makes. The
+// status returned for the leaf path named in failLeaf (if any) is 500.
+type ldapRequestRecorder struct {
+	requests []string
+	bodies   map[string]string
+}
+
+func newLdapRequestRecorder(failLeaf string) *ldapRequestRecorder {
+	rec := &ldapRequestRecorder{bodies: map[string]string{}}
+	const root = "/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		leaf := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, root), "/")
+		key := r.Method + " " + leaf
+		rec.requests = append(rec.requests, strings.TrimSpace(key))
+		if r.Body != nil {
+			var raw map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&raw); err == nil {
+				b, _ := json.Marshal(raw)
+				rec.bodies[strings.TrimSpace(key)] = string(b)
+			}
+		}
+		if failLeaf != "" && leaf == failLeaf {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+	mux.HandleFunc(root, handler)
+	mux.HandleFunc(root+"/", handler)
+	return rec
+}
+
+// TestUnitSetLdapConfigWrites verifies the wire behavior of the vendored
+// client's SetLdapConfig: scalars are PATCHed without the leaf-lists, and each
+// leaf-list is replaced with PUT or cleared with DELETE.
+func TestUnitSetLdapConfigWrites(t *testing.T) {
+	cases := []struct {
+		name         string
+		config       *f5os.LdapConfig
+		wantRequests []string
+		wantBodies   map[string]string
+	}{
+		{
+			name: "scalars and string base",
+			config: &f5os.LdapConfig{
+				BaseDN: "dc=a,dc=com", BindDN: "cn=admin", BindTimelimit: int64(20), SSL: "on", ChaseReferrals: false,
+				UserObjectClass: []string{"person"}, GroupObjectClass: []string{"groupOfNames", "posixGroup"},
+			},
+			wantRequests: []string{"PATCH", "PUT base", "PUT user-object-class", "PUT group-object-class"},
+			wantBodies: map[string]string{
+				"PATCH":                  `{"f5-openconfig-aaa-ldap:ldap":{"bind_timelimit":20,"binddn":"cn=admin","chase-referrals":false,"ssl":"on"}}`,
+				"PUT base":               `{"f5-openconfig-aaa-ldap:base":["dc=a,dc=com"]}`,
+				"PUT user-object-class":  `{"f5-openconfig-aaa-ldap:user-object-class":["person"]}`,
+				"PUT group-object-class": `{"f5-openconfig-aaa-ldap:group-object-class":["groupOfNames","posixGroup"]}`,
+			},
+		},
+		{
+			name:         "base as a device list (baseline restore shape)",
+			config:       &f5os.LdapConfig{BaseDN: []interface{}{"dc=a,dc=com", "dc=b,dc=com"}},
+			wantRequests: []string{"PUT base"},
+			wantBodies:   map[string]string{"PUT base": `{"f5-openconfig-aaa-ldap:base":["dc=a,dc=com","dc=b,dc=com"]}`},
+		},
+		{
+			name: "empty lists are deleted, not PUT",
+			config: &f5os.LdapConfig{
+				BaseDN: []string{}, UserObjectClass: []string{}, GroupObjectClass: []string{},
+			},
+			wantRequests: []string{"DELETE base", "DELETE user-object-class", "DELETE group-object-class"},
+		},
+		{
+			name:         "unset lists and empty base string send nothing",
+			config:       &f5os.LdapConfig{BaseDN: ""},
+			wantRequests: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccPreUnitCheck(t)
+			setupMockPlatformVersion(mux, "2.0.0")
+			rec := newLdapRequestRecorder("")
+			defer teardown()
+
+			client, err := newTestClientFromEnv()
+			if err != nil {
+				t.Fatalf("failed to create client: %v", err)
+			}
+			if err := client.SetLdapConfig(tc.config); err != nil {
+				t.Fatalf("SetLdapConfig failed: %v", err)
+			}
+			if !slices.Equal(rec.requests, tc.wantRequests) {
+				t.Errorf("requests = %v, want %v", rec.requests, tc.wantRequests)
+			}
+			for key, want := range tc.wantBodies {
+				if got := rec.bodies[key]; got != want {
+					t.Errorf("%s body = %s, want %s", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestUnitSetLdapConfigLeafListErrors verifies that a failed leaf-list write is
+// reported with the leaf name, for both the PUT and the DELETE path.
+func TestUnitSetLdapConfigLeafListErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		config  *f5os.LdapConfig
+		leaf    string
+		wantErr string
+	}{
+		{"PUT fails", &f5os.LdapConfig{UserObjectClass: []string{"person"}}, "user-object-class", "PUT ldap user-object-class failed"},
+		{"DELETE fails", &f5os.LdapConfig{GroupObjectClass: []string{}}, "group-object-class", "DELETE ldap group-object-class failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccPreUnitCheck(t)
+			setupMockPlatformVersion(mux, "2.0.0")
+			newLdapRequestRecorder(tc.leaf)
+			defer teardown()
+
+			client, err := newTestClientFromEnv()
+			if err != nil {
+				t.Fatalf("failed to create client: %v", err)
+			}
+			err = client.SetLdapConfig(tc.config)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // testAccCheckLdapApplied queries the device directly (bypassing the resource
-// Read method) and verifies the LDAP object-class leaf-lists match the
-// expected values.
+// Read method) and verifies the LDAP object-class leaf-lists exactly match the
+// expected values. The client replaces the lists, so extra entries or a
+// leftover list (nil/empty expectation) mean a write was not applied.
 func testAccCheckLdapApplied(userClasses, groupClasses []string) tfresource.TestCheckFunc {
 	return func(s *terraform.State) error {
 		client, err := newTestClientFromEnv()
@@ -4840,19 +6670,795 @@ func testAccCheckLdapApplied(userClasses, groupClasses []string) tfresource.Test
 		if err != nil {
 			return fmt.Errorf("GetLdapConfig failed: %w", err)
 		}
-		// Check that configured classes are present (subset), not exact match.
-		// PATCH merges; pre-existing device defaults remain.
-		for _, want := range userClasses {
-			if !slices.Contains(config.UserObjectClass, want) {
-				return fmt.Errorf("user-object-class: missing %q in %v", want, config.UserObjectClass)
+		if !slices.Equal(config.UserObjectClass, userClasses) {
+			return fmt.Errorf("user-object-class: device has %v, want %v", config.UserObjectClass, userClasses)
+		}
+		if !slices.Equal(config.GroupObjectClass, groupClasses) {
+			return fmt.Errorf("group-object-class: device has %v, want %v", config.GroupObjectClass, groupClasses)
+		}
+		return nil
+	}
+}
+
+// ldapDeviceScalarFields maps each scalar ldap attribute in Terraform state to
+// the value the device returns for it. bind_pw is intentionally absent
+// (write-only). ssl is an enum on the device (on/off/start_tls) and is reduced
+// to the bool the Terraform attribute uses.
+var ldapDeviceScalarFields = map[string]func(*f5os.LdapConfig) interface{}{
+	"base_dn":          func(c *f5os.LdapConfig) interface{} { return c.BaseDN },
+	"bind_dn":          func(c *f5os.LdapConfig) interface{} { return c.BindDN },
+	"bind_timeout":     func(c *f5os.LdapConfig) interface{} { return c.BindTimelimit },
+	"read_timeout":     func(c *f5os.LdapConfig) interface{} { return c.Timelimit },
+	"idle_timeout":     func(c *f5os.LdapConfig) interface{} { return c.IdleTimelimit },
+	"ldap_version":     func(c *f5os.LdapConfig) interface{} { return c.LDAPVersion },
+	"chase_referrals":  func(c *f5os.LdapConfig) interface{} { return c.ChaseReferrals },
+	"active_directory": func(c *f5os.LdapConfig) interface{} { return c.ActiveDirectory },
+	"unix_attributes":  func(c *f5os.LdapConfig) interface{} { return c.UnixAttributes },
+	"ignore_case":      func(c *f5os.LdapConfig) interface{} { return c.IgnoreCase },
+	"ssl": func(c *f5os.LdapConfig) interface{} {
+		mode, ok := c.SSL.(string)
+		if !ok {
+			return c.SSL
+		}
+		return mode == "on" || mode == "start_tls"
+	},
+}
+
+// testAccCheckLdapStateMatchesDevice GETs the LDAP config straight from the
+// device (bypassing the resource Read) and verifies that every scalar ldap
+// attribute recorded in Terraform state has the same value on the device. This
+// catches an Update that is reflected in state but never applied on the device.
+func testAccCheckLdapStateMatchesDevice(resourceName string) tfresource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[resourceName]
+		if !ok {
+			return fmt.Errorf("resource %s not found in state", resourceName)
+		}
+		client, err := newTestClientFromEnv()
+		if err != nil {
+			return fmt.Errorf("failed to create client: %w", err)
+		}
+		device, err := client.GetLdapConfig()
+		if err != nil {
+			return fmt.Errorf("GetLdapConfig failed: %w", err)
+		}
+
+		var mismatches []string
+		for attr, deviceValue := range ldapDeviceScalarFields {
+			stateValue, set := rs.Primary.Attributes["ldap."+attr]
+			if !set {
+				continue
+			}
+			got := device2String(deviceValue(device))
+			if got != stateValue {
+				mismatches = append(mismatches, fmt.Sprintf("ldap.%s: state=%q device=%q", attr, stateValue, got))
 			}
 		}
-		for _, want := range groupClasses {
-			if !slices.Contains(config.GroupObjectClass, want) {
-				return fmt.Errorf("group-object-class: missing %q in %v", want, config.GroupObjectClass)
+		if len(mismatches) > 0 {
+			slices.Sort(mismatches)
+			return fmt.Errorf("terraform state does not match device: %s", strings.Join(mismatches, "; "))
+		}
+		return nil
+	}
+}
+
+// device2String renders a raw JSON-decoded device value the way Terraform
+// state stores it (nil, meaning the device has no value, becomes "").
+func device2String(v interface{}) string {
+	switch val := v.(type) {
+	case nil:
+		return ""
+	case []interface{}:
+		// The device models base as a leaf-list; a single entry maps to the
+		// string base_dn attribute.
+		parts := make([]string, 0, len(val))
+		for _, e := range val {
+			parts = append(parts, fmt.Sprint(e))
+		}
+		return strings.Join(parts, ",")
+	}
+	return fmt.Sprint(v)
+}
+
+// restoreLdapCommonTestBaseline restores only the fields modified by the
+// pre-2.0 acceptance test, including an originally absent or scalar base.
+func restoreLdapCommonTestBaseline(client *f5os.F5os, baseline *f5os.LdapConfig) error {
+	const ldapURI = "/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	current, err := client.GetLdapConfig()
+	if err != nil {
+		return fmt.Errorf("read LDAP configuration before restoration: %w", err)
+	}
+
+	var problems []error
+	scalars := map[string]interface{}{}
+	if !reflect.DeepEqual(current.BindTimelimit, baseline.BindTimelimit) {
+		scalars["bind_timelimit"] = baseline.BindTimelimit
+	}
+	baseChanged := !reflect.DeepEqual(current.BaseDN, baseline.BaseDN)
+	if original, ok := baseline.BaseDN.(string); ok && baseChanged {
+		scalars["base"] = original
+	}
+	if len(scalars) > 0 {
+		body, err := json.Marshal(map[string]interface{}{"f5-openconfig-aaa-ldap:ldap": scalars})
+		if err != nil {
+			problems = append(problems, fmt.Errorf("marshal LDAP restoration: %w", err))
+		} else if _, err := client.PatchRequest(ldapURI, body); err != nil {
+			problems = append(problems, fmt.Errorf("restore LDAP scalar fields: %w", err))
+		}
+	}
+	if baseChanged {
+		switch original := baseline.BaseDN.(type) {
+		case nil:
+			if err := client.DeleteRequest(ldapURI + "/base"); err != nil {
+				problems = append(problems, fmt.Errorf("clear LDAP base: %w", err))
+			}
+		case []interface{}:
+			values := make([]string, len(original))
+			for i, value := range original {
+				text, ok := value.(string)
+				if !ok {
+					return errors.Join(append(problems, fmt.Errorf("unsupported LDAP base entry type %T", value))...)
+				}
+				values[i] = text
+			}
+			if err := client.SetLdapConfig(&f5os.LdapConfig{BaseDN: values}); err != nil {
+				problems = append(problems, fmt.Errorf("restore LDAP base list: %w", err))
+			}
+		case string:
+			// Restored with the scalar PATCH above.
+		default:
+			problems = append(problems, fmt.Errorf("unsupported LDAP base type %T", original))
+		}
+	}
+
+	restored, err := client.GetLdapConfig()
+	if err != nil {
+		return errors.Join(append(problems, fmt.Errorf("verify LDAP restoration: %w", err))...)
+	}
+	if !reflect.DeepEqual(restored.BaseDN, baseline.BaseDN) || !reflect.DeepEqual(restored.BindTimelimit, baseline.BindTimelimit) {
+		problems = append(problems, errors.New("LDAP base or bind timeout does not match the baseline"))
+	}
+	return errors.Join(problems...)
+}
+
+func TestUnitRestoreLdapCommonTestBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base interface{}
+	}{
+		{name: "absent base"},
+		{name: "scalar base", base: "dc=original,dc=com"},
+		{name: "base list", base: []interface{}{"dc=first,dc=com", "dc=second,dc=com"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccPreUnitCheck(t)
+			setupMockPlatformVersion(mux, "1.8.3")
+			setupLdapMock(t, map[string]interface{}{"base": []interface{}{"dc=test,dc=com"}, "bind_timelimit": 20})
+			defer teardown()
+			client, err := newTestClientFromEnv()
+			if err != nil {
+				t.Fatalf("create client: %v", err)
+			}
+			baseline := &f5os.LdapConfig{BaseDN: tc.base, BindTimelimit: float64(10)}
+			if err := restoreLdapCommonTestBaseline(client, baseline); err != nil {
+				t.Fatalf("restore LDAP baseline: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnitRestoreLdapCommonTestBaselineFailure(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "1.8.3")
+	defer teardown()
+	const ldapURI = "/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	mux.HandleFunc(ldapURI, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"f5-openconfig-aaa-ldap:ldap":{"base":["dc=test,dc=com"],"bind_timelimit":10}}`)
+	})
+	mux.HandleFunc(ldapURI+"/base", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	err = restoreLdapCommonTestBaseline(client, &f5os.LdapConfig{BindTimelimit: float64(10)})
+	if err == nil || !strings.Contains(err.Error(), "clear LDAP base") {
+		t.Errorf("restore error = %v, want a base cleanup error", err)
+	}
+}
+
+func ldapTestScalarValues(config *f5os.LdapConfig) map[string]interface{} {
+	return map[string]interface{}{
+		"binddn":           config.BindDN,
+		"bind_timelimit":   config.BindTimelimit,
+		"timelimit":        config.Timelimit,
+		"idle_timelimit":   config.IdleTimelimit,
+		"ldap_version":     config.LDAPVersion,
+		"ssl":              config.SSL,
+		"chase-referrals":  config.ChaseReferrals,
+		"active_directory": config.ActiveDirectory,
+		"unix_attributes":  config.UnixAttributes,
+		"ignore-case":      config.IgnoreCase,
+	}
+}
+
+func validateLdapTestBase(base interface{}) error {
+	switch value := base.(type) {
+	case nil, string:
+		return nil
+	case []string:
+		if len(value) == 0 {
+			return errors.New("empty LDAP base list cannot be safely restored")
+		}
+		return nil
+	case []interface{}:
+		if len(value) == 0 {
+			return errors.New("empty LDAP base list cannot be safely restored")
+		}
+		for _, entry := range value {
+			if _, ok := entry.(string); !ok {
+				return fmt.Errorf("unsupported LDAP base entry type %T", entry)
 			}
 		}
 		return nil
+	default:
+		return fmt.Errorf("unsupported LDAP base type %T", value)
+	}
+}
+
+func validateLdapTestBaseline(baseline *f5os.LdapConfig) error {
+	if err := validateLdapTestBase(baseline.BaseDN); err != nil {
+		return err
+	}
+	if len(baseline.UserObjectClass) == 0 || len(baseline.GroupObjectClass) == 0 {
+		return errors.New("empty or absent object-class lists cannot be safely restored")
+	}
+	return nil
+}
+
+// restoreLdapTestBaseline restores the leaves modified by the 2.0 LDAP tests.
+func restoreLdapTestBaseline(client *f5os.F5os, baseline *f5os.LdapConfig, restoreScalars bool) error {
+	const ldapURI = "/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	if err := validateLdapTestBase(baseline.BaseDN); err != nil {
+		return err
+	}
+	current, err := client.GetLdapConfig()
+	if err != nil {
+		return fmt.Errorf("read LDAP configuration before restoration: %w", err)
+	}
+
+	var problems []error
+	userChanged := !reflect.DeepEqual(current.UserObjectClass, baseline.UserObjectClass)
+	groupChanged := !reflect.DeepEqual(current.GroupObjectClass, baseline.GroupObjectClass)
+	restoreActiveDirectory := false
+	if (userChanged || groupChanged) && current.ActiveDirectory == true {
+		body := []byte(`{"f5-openconfig-aaa-ldap:ldap":{"active_directory":false}}`)
+		if _, err := client.PatchRequest(ldapURI, body); err != nil {
+			problems = append(problems, fmt.Errorf("disable Active Directory for LDAP list restoration: %w", err))
+		} else {
+			current.ActiveDirectory = false
+			restoreActiveDirectory = true
+		}
+	}
+
+	if !reflect.DeepEqual(current.BaseDN, baseline.BaseDN) {
+		switch base := baseline.BaseDN.(type) {
+		case nil:
+			if err := client.SetLdapConfig(&f5os.LdapConfig{BaseDN: []string{}}); err != nil {
+				problems = append(problems, fmt.Errorf("restore LDAP base: %w", err))
+			}
+		case string:
+			body, err := json.Marshal(map[string]interface{}{"f5-openconfig-aaa-ldap:ldap": map[string]interface{}{"base": base}})
+			if err != nil {
+				problems = append(problems, fmt.Errorf("marshal LDAP base restoration: %w", err))
+			} else if _, err := client.PatchRequest(ldapURI, body); err != nil {
+				problems = append(problems, fmt.Errorf("restore LDAP scalar base: %w", err))
+			}
+		case []interface{}, []string:
+			if err := client.SetLdapConfig(&f5os.LdapConfig{BaseDN: base}); err != nil {
+				problems = append(problems, fmt.Errorf("restore LDAP base: %w", err))
+			}
+		}
+	}
+	if userChanged {
+		values := baseline.UserObjectClass
+		if values == nil {
+			values = []string{}
+		}
+		if err := client.SetLdapConfig(&f5os.LdapConfig{UserObjectClass: values}); err != nil {
+			problems = append(problems, fmt.Errorf("restore LDAP user object classes: %w", err))
+		}
+	}
+	if groupChanged {
+		values := baseline.GroupObjectClass
+		if values == nil {
+			values = []string{}
+		}
+		if err := client.SetLdapConfig(&f5os.LdapConfig{GroupObjectClass: values}); err != nil {
+			problems = append(problems, fmt.Errorf("restore LDAP group object classes: %w", err))
+		}
+	}
+
+	currentScalars := ldapTestScalarValues(current)
+	wantScalars := map[string]interface{}{}
+	if restoreScalars {
+		wantScalars = ldapTestScalarValues(baseline)
+	} else if restoreActiveDirectory {
+		wantScalars["active_directory"] = true
+	}
+	patch := map[string]interface{}{}
+	for leaf, want := range wantScalars {
+		if reflect.DeepEqual(currentScalars[leaf], want) {
+			continue
+		}
+		if want == nil {
+			if err := client.DeleteRequest(ldapURI + "/" + leaf); err != nil {
+				problems = append(problems, fmt.Errorf("clear LDAP %s: %w", leaf, err))
+			}
+		} else {
+			patch[leaf] = want
+		}
+	}
+	if len(patch) > 0 {
+		body, err := json.Marshal(map[string]interface{}{"f5-openconfig-aaa-ldap:ldap": patch})
+		if err != nil {
+			problems = append(problems, fmt.Errorf("marshal LDAP scalar restoration: %w", err))
+		} else if _, err := client.PatchRequest(ldapURI, body); err != nil {
+			problems = append(problems, fmt.Errorf("restore LDAP scalar fields: %w", err))
+		}
+	}
+
+	restored, err := client.GetLdapConfig()
+	if err != nil {
+		return errors.Join(append(problems, fmt.Errorf("verify LDAP restoration: %w", err))...)
+	}
+	if !reflect.DeepEqual(restored.BaseDN, baseline.BaseDN) ||
+		!reflect.DeepEqual(restored.UserObjectClass, baseline.UserObjectClass) ||
+		!reflect.DeepEqual(restored.GroupObjectClass, baseline.GroupObjectClass) {
+		problems = append(problems, errors.New("LDAP leaf-lists do not match the baseline"))
+	}
+	restoredScalars := ldapTestScalarValues(restored)
+	for leaf, want := range wantScalars {
+		if !reflect.DeepEqual(restoredScalars[leaf], want) {
+			problems = append(problems, fmt.Errorf("LDAP %s does not match the baseline", leaf))
+		}
+	}
+	return errors.Join(problems...)
+}
+
+func TestUnitValidateLdapTestBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		baseline *f5os.LdapConfig
+		wantErr  bool
+	}{
+		{"absent base", &f5os.LdapConfig{UserObjectClass: []string{"user"}, GroupObjectClass: []string{"group"}}, false},
+		{"unrestorable base", &f5os.LdapConfig{BaseDN: []interface{}{42}, UserObjectClass: []string{"user"}, GroupObjectClass: []string{"group"}}, true},
+		{"empty base", &f5os.LdapConfig{BaseDN: []interface{}{}, UserObjectClass: []string{"user"}, GroupObjectClass: []string{"group"}}, true},
+		{"absent classes", &f5os.LdapConfig{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateLdapTestBaseline(tc.baseline); (err != nil) != tc.wantErr {
+				t.Errorf("validate baseline error = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestUnitRestoreLdapTestBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		baseline       *f5os.LdapConfig
+		restoreScalars bool
+	}{
+		{name: "absent values", baseline: &f5os.LdapConfig{}, restoreScalars: true},
+		{
+			name:           "existing values",
+			restoreScalars: true,
+			baseline: &f5os.LdapConfig{
+				BaseDN:           []interface{}{"dc=first,dc=com", "dc=second,dc=com"},
+				BindDN:           "cn=original",
+				BindTimelimit:    float64(10),
+				Timelimit:        float64(0),
+				IdleTimelimit:    float64(5),
+				LDAPVersion:      float64(2),
+				SSL:              "start_tls",
+				ChaseReferrals:   false,
+				ActiveDirectory:  true,
+				UnixAttributes:   false,
+				IgnoreCase:       true,
+				UserObjectClass:  []string{"originalUser"},
+				GroupObjectClass: []string{"originalGroup"},
+			},
+		},
+		{name: "leaf lists only", baseline: &f5os.LdapConfig{}, restoreScalars: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccPreUnitCheck(t)
+			setupMockPlatformVersion(mux, "2.0.0")
+			device := map[string]interface{}{
+				"base": []interface{}{"dc=test,dc=com"}, "binddn": "cn=test",
+				"bind_timelimit": float64(20), "active_directory": true,
+				"timelimit": float64(30), "idle_timelimit": float64(60), "ldap_version": float64(3),
+				"ssl": "on", "chase-referrals": true, "unix_attributes": true, "ignore-case": false,
+				"user-object-class": []interface{}{"testUser"}, "group-object-class": []interface{}{"testGroup"},
+			}
+			setupLdapMock(t, device)
+			defer teardown()
+			client, err := newTestClientFromEnv()
+			if err != nil {
+				t.Fatalf("create client: %v", err)
+			}
+			if err := restoreLdapTestBaseline(client, tc.baseline, tc.restoreScalars); err != nil {
+				t.Fatalf("restore LDAP baseline: %v", err)
+			}
+			if !tc.restoreScalars && (device["binddn"] != "cn=test" || device["active_directory"] != true) {
+				t.Fatalf("list-only cleanup modified scalar fields: %v", device)
+			}
+		})
+	}
+}
+
+func TestUnitRestoreLdapTestBaselineFailure(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	defer teardown()
+	const ldapURI = "/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	mux.HandleFunc(ldapURI, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"f5-openconfig-aaa-ldap:ldap":{"binddn":"cn=test"}}`)
+	})
+	mux.HandleFunc(ldapURI+"/binddn", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	err = restoreLdapTestBaseline(client, &f5os.LdapConfig{}, true)
+	if err == nil || !strings.Contains(err.Error(), "clear LDAP binddn") {
+		t.Errorf("restore error = %v, want a binddn cleanup error", err)
+	}
+}
+
+// TestAccAuthResourceLdapCommonPre20 exercises create, update and destroy on
+// F5OS 1.7 through 1.x without configuring the 2.0-only object classes.
+func TestAccAuthResourceLdapCommonPre20(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	testAccPreCheck(t)
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatalf("create F5OS client: %v", err)
+	}
+	if !platformVersionAtLeast(client.PlatformVersion, "v1.7") || platformVersionAtLeast(client.PlatformVersion, "v2.0") {
+		t.Skipf("requires F5OS 1.7 through 1.x, device reports %q", client.PlatformVersion)
+	}
+	auth := &AuthResource{client: client}
+	methods, err := auth.getAuthOrder(context.Background())
+	if err != nil {
+		t.Fatalf("read authentication order: %v", err)
+	}
+	if len(methods) == 0 || methods[0] != "local" {
+		t.Skip("authentication order must already have local first")
+	}
+	for _, method := range methods {
+		if !slices.Contains([]string{"local", "radius", "tacacs", "ldap"}, method) {
+			t.Skipf("cannot safely preserve authentication method %q", method)
+		}
+	}
+	baseline, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read LDAP baseline: %v", err)
+	}
+	switch base := baseline.BaseDN.(type) {
+	case nil, string:
+	case []interface{}:
+		for _, value := range base {
+			if _, ok := value.(string); !ok {
+				t.Skipf("cannot safely restore LDAP base entry of type %T", value)
+			}
+		}
+	default:
+		t.Skipf("cannot safely restore LDAP base of type %T", base)
+	}
+	if baseline.BindTimelimit == nil {
+		t.Skip("cannot safely restore an absent bind timeout")
+	}
+
+	t.Cleanup(func() {
+		if err := restoreLdapCommonTestBaseline(client, baseline); err != nil {
+			t.Errorf("restore LDAP baseline: %v", err)
+		}
+		current, err := auth.getAuthOrder(context.Background())
+		if err != nil {
+			t.Errorf("read authentication order during cleanup: %v", err)
+			return
+		}
+		if !slices.Equal(current, methods) {
+			if err := client.SetAuthOrder(methods); err != nil {
+				t.Errorf("restore authentication order: %v", err)
+				return
+			}
+			current, err = auth.getAuthOrder(context.Background())
+			if err != nil || !slices.Equal(current, methods) {
+				t.Errorf("verify authentication order restoration: %v", err)
+			}
+		}
+	})
+
+	const ldapURI = "/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	for _, leaf := range []string{"base", "bind_timelimit"} {
+		if err := client.DeleteRequest(ldapURI + "/" + leaf); err != nil {
+			t.Fatalf("capture LDAP defaults: reset %s: %v", leaf, err)
+		}
+	}
+	defaults, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read LDAP defaults: %v", err)
+	}
+	if device2String(defaults.BaseDN) != "" {
+		t.Fatal("LDAP base was not cleared when capturing defaults")
+	}
+	updatedTimeout := 20
+	if device2String(defaults.BindTimelimit) == "20" {
+		updatedTimeout = 15
+	}
+
+	authOrder, err := json.Marshal(methods)
+	if err != nil {
+		t.Fatalf("serialize authentication order: %v", err)
+	}
+	config := func(base string, timeout int) string {
+		return fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  auth_order = %s
+  ldap = {
+    base_dn      = %q
+    bind_timeout = %d
+  }
+}
+`, authOrder, base, timeout)
+	}
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(_ *terraform.State) error {
+			got, err := client.GetLdapConfig()
+			if err != nil {
+				return fmt.Errorf("read LDAP after destroy: %w", err)
+			}
+			if !reflect.DeepEqual(got.BaseDN, defaults.BaseDN) ||
+				!reflect.DeepEqual(got.BindTimelimit, defaults.BindTimelimit) {
+				return fmt.Errorf("LDAP base or bind timeout does not match device defaults after destroy")
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{
+			{
+				Config: config("dc=tf-acceptance-one,dc=example,dc=com", 10),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.base_dn", "dc=tf-acceptance-one,dc=example,dc=com"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.bind_timeout", "10"),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				),
+			},
+			{
+				Config: config("dc=tf-acceptance-two,dc=example,dc=com", updatedTimeout),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.base_dn", "dc=tf-acceptance-two,dc=example,dc=com"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.bind_timeout", strconv.Itoa(updatedTimeout)),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				),
+			},
+		},
+	})
+}
+
+// TestAccAuthResourceLdapScalarDrift verifies that Terraform detects and
+// repairs out-of-band additions and removals using the real device.
+func TestAccAuthResourceLdapScalarDrift(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	testAccPreCheck(t)
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatalf("create F5OS client: %v", err)
+	}
+	if !platformVersionAtLeast(client.PlatformVersion, "v2.0") {
+		t.Skipf("requires F5OS 2.0 or later, device reports %q", client.PlatformVersion)
+	}
+	auth := &AuthResource{client: client}
+	methods, err := auth.getAuthOrder(context.Background())
+	if err != nil {
+		t.Fatalf("read authentication order: %v", err)
+	}
+	if len(methods) == 0 || methods[0] != "local" {
+		t.Skip("authentication order must already have local first")
+	}
+	for _, method := range methods {
+		if !slices.Contains([]string{"local", "radius", "tacacs", "ldap"}, method) {
+			t.Skipf("cannot safely preserve authentication method %q", method)
+		}
+	}
+	baseline, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read LDAP baseline: %v", err)
+	}
+	if err := validateLdapTestBase(baseline.BaseDN); err != nil {
+		t.Skipf("cannot safely restore LDAP baseline: %v", err)
+	}
+	t.Cleanup(func() {
+		current, err := client.GetLdapConfig()
+		if err != nil {
+			t.Errorf("read LDAP configuration before cleanup: %v", err)
+		} else {
+			restore := *current
+			restore.BaseDN = baseline.BaseDN
+			restore.BindDN = baseline.BindDN
+			if err := restoreLdapTestBaseline(client, &restore, true); err != nil {
+				t.Errorf("restore LDAP baseline: %v", err)
+			}
+		}
+		currentMethods, err := auth.getAuthOrder(context.Background())
+		if err != nil {
+			t.Errorf("read authentication order during cleanup: %v", err)
+			return
+		}
+		if !slices.Equal(currentMethods, methods) {
+			if err := client.SetAuthOrder(methods); err != nil {
+				t.Errorf("restore authentication order: %v", err)
+				return
+			}
+			currentMethods, err = auth.getAuthOrder(context.Background())
+			if err != nil || !slices.Equal(currentMethods, methods) {
+				t.Errorf("verify authentication order restoration: %v", err)
+			}
+		}
+	})
+
+	authOrder, err := json.Marshal(methods)
+	if err != nil {
+		t.Fatalf("serialize authentication order: %v", err)
+	}
+	const base = "dc=tf-drift,dc=example,dc=com"
+	const extraBase = "dc=tf-stale,dc=example,dc=com"
+	const bind = "cn=tf-drift,dc=example,dc=com"
+	config := fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  auth_order = %s
+  ldap = {
+    base_dn = %q
+    bind_dn = %q
+  }
+}
+`, authOrder, base, bind)
+	check := tfresource.ComposeAggregateTestCheckFunc(
+		tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.base_dn", base),
+		tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.bind_dn", bind),
+		testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+	)
+	const ldapURI = "/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	removeLeaf := func(leaf string) {
+		t.Helper()
+		if err := client.DeleteRequest(ldapURI + "/" + leaf); err != nil {
+			t.Fatalf("remove LDAP %s: %v", leaf, err)
+		}
+		got, err := client.GetLdapConfig()
+		if err != nil {
+			t.Fatalf("read LDAP after removing %s: %v", leaf, err)
+		}
+		if leaf == "base" {
+			value, err := ldapBaseDN(got.BaseDN)
+			if err != nil || value != "" {
+				t.Fatalf("LDAP base was not removed: %v, %v", got.BaseDN, err)
+			}
+		} else if got.BindDN != nil && got.BindDN != "" {
+			t.Fatalf("LDAP bind DN was not removed: %v", got.BindDN)
+		}
+	}
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{Config: config, Check: check},
+			{
+				PreConfig: func() {
+					if err := client.SetLdapConfig(&f5os.LdapConfig{BaseDN: []string{base, extraBase}}); err != nil {
+						t.Fatalf("add stale LDAP base: %v", err)
+					}
+					got, err := client.GetLdapConfig()
+					if err != nil {
+						t.Fatalf("read LDAP base after adding drift: %v", err)
+					}
+					if !reflect.DeepEqual(got.BaseDN, []interface{}{base, extraBase}) {
+						t.Fatalf("device did not retain both LDAP bases: %v", got.BaseDN)
+					}
+				},
+				Config:             config,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{Config: config, Check: check},
+			{
+				PreConfig:          func() { removeLeaf("base") },
+				Config:             config,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{Config: config, Check: check},
+			{
+				PreConfig:          func() { removeLeaf("binddn") },
+				Config:             config,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{Config: config, Check: check},
+		},
+	})
+}
+
+// TestAccLdapRestoreAbsentBaseline exercises cleanup when the original LDAP
+// base and bind DN are absent, even if the device's real baseline has them.
+func TestAccLdapRestoreAbsentBaseline(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	testAccPreCheck(t)
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatalf("create F5OS client: %v", err)
+	}
+	if !platformVersionAtLeast(client.PlatformVersion, "v2.0") {
+		t.Skipf("requires F5OS 2.0 or later, device reports %q", client.PlatformVersion)
+	}
+	baseline, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read LDAP baseline: %v", err)
+	}
+	if err := validateLdapTestBaseline(baseline); err != nil {
+		t.Skipf("cannot safely restore LDAP baseline: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := restoreLdapTestBaseline(client, baseline, true); err != nil {
+			t.Errorf("restore original LDAP baseline: %v", err)
+		}
+	})
+
+	const ldapURI = "/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	if baseline.BaseDN != nil {
+		if err := client.DeleteRequest(ldapURI + "/base"); err != nil {
+			t.Fatalf("remove original LDAP base: %v", err)
+		}
+	}
+	if baseline.BindDN != nil {
+		if err := client.DeleteRequest(ldapURI + "/binddn"); err != nil {
+			t.Fatalf("remove original LDAP bind DN: %v", err)
+		}
+	}
+	absent, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read absent LDAP baseline: %v", err)
+	}
+	if absent.BaseDN != nil || absent.BindDN != nil {
+		t.Fatalf("device still reports LDAP base or bind DN after deletion")
+	}
+	const base = "dc=tf-cleanup,dc=example,dc=com"
+	const bind = "cn=tf-cleanup,dc=example,dc=com"
+	if err := client.SetLdapConfig(&f5os.LdapConfig{BaseDN: base, BindDN: bind}); err != nil {
+		t.Fatalf("set temporary LDAP base and bind DN: %v", err)
+	}
+	set, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read temporary LDAP settings: %v", err)
+	}
+	if !reflect.DeepEqual(set.BaseDN, []interface{}{base}) || set.BindDN != bind {
+		t.Fatalf("temporary LDAP base and bind DN were not applied")
+	}
+	if err := restoreLdapTestBaseline(client, absent, true); err != nil {
+		t.Fatalf("restore absent LDAP baseline: %v", err)
 	}
 }
 
@@ -4863,8 +7469,7 @@ func testAccCheckLdapApplied(userClasses, groupClasses []string) tfresource.Test
 //
 // Safety:
 //   - auth_order always keeps "local" first
-//   - ldap Delete is a no-op, so the true device baseline is captured up front
-//     and restored in t.Cleanup
+//   - the true device baseline is captured up front and restored in t.Cleanup
 func TestAccAuthResourceLdap(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
 		t.Skip("TF_ACC not set; skipping acceptance test")
@@ -4877,23 +7482,18 @@ func TestAccAuthResourceLdap(t *testing.T) {
 		t.Skipf("skipping: ldap object classes require F5OS 2.0.0+ but device reports %q", client.PlatformVersion)
 	}
 
-	// Capture the true device baseline so it can be restored after the test,
-	// since the ldap block has no Delete restoration.
+	// Capture the true device baseline so it can be restored after the test.
 	trueBaseline, err := client.GetLdapConfig()
 	if err != nil {
 		t.Fatalf("Failed to read true device baseline ldap config: %v", err)
 	}
+	if err := validateLdapTestBaseline(trueBaseline); err != nil {
+		t.Skipf("cannot safely restore LDAP baseline: %v", err)
+	}
 
 	t.Cleanup(func() {
-		cleanupClient, err := newTestClientFromEnv()
-		if err != nil {
-			t.Logf("WARNING: cleanup failed to create client: %v", err)
-			return
-		}
-		if err := cleanupClient.SetLdapConfig(trueBaseline); err != nil {
-			t.Logf("WARNING: cleanup failed to restore ldap config: %v", err)
-		} else {
-			t.Logf("Cleanup: restored ldap config to baseline")
+		if err := restoreLdapTestBaseline(client, trueBaseline, true); err != nil {
+			t.Errorf("restore LDAP baseline: %v", err)
 		}
 	})
 
@@ -4908,28 +7508,304 @@ func TestAccAuthResourceLdap(t *testing.T) {
 					tfresource.TestCheckResourceAttr("f5os_auth.test", "auth_order.0", "local"),
 					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.user_object_class.0", "posixAccount"),
 					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.group_object_class.0", "posixGroup"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.base_dn", "dc=example,dc=com"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.bind_timeout", "10"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ssl", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.chase_referrals", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.active_directory", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.unix_attributes", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ignore_case", "true"),
 					testAccCheckLdapApplied([]string{"posixAccount"}, []string{"posixGroup"}),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
 				),
 			},
-			// Step 2: Update the user object classes
+			// Step 2: Update the common config and the user object classes
 			{
 				Config: testAccAuthResourceLdapConfigUpdated,
 				Check: tfresource.ComposeAggregateTestCheckFunc(
 					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.user_object_class.0", "posixAccount"),
 					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.user_object_class.1", "inetOrgPerson"),
 					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.group_object_class.0", "posixGroup"),
-					testAccCheckLdapApplied([]string{"posixAccount", "inetOrgPerson"}, []string{"posixGroup"}),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.group_object_class.1", "groupOfNames"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.base_dn", "dc=updated,dc=example,dc=com"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.bind_timeout", "20"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ssl", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.chase_referrals", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.active_directory", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.unix_attributes", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ignore_case", "false"),
+					testAccCheckLdapApplied([]string{"posixAccount", "inetOrgPerson"}, []string{"posixGroup", "groupOfNames"}),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
 				),
 			},
-			// Step 3: Import
+			// Step 3: Clear both object-class lists. The client DELETEs each
+			// leaf-list and the device resets it to its default (it never
+			// holds an empty list): posixAccount for users, posixGroup for
+			// groups. State keeps the empty lists. Step 2 held different
+			// values, so only a real reset on the device passes.
 			{
-				ResourceName:            "f5os_auth.test",
-				ImportState:             true,
-				ImportStateVerify:       true,
+				Config: testAccAuthResourceLdapConfigObjectClassesCleared,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.user_object_class.#", "0"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.group_object_class.#", "0"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ssl", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.chase_referrals", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.active_directory", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.unix_attributes", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ignore_case", "false"),
+					testAccCheckLdapApplied([]string{"posixAccount"}, []string{"posixGroup"}),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				),
+			},
+			// Step 4: Switch to Active Directory mode and drop the object classes.
+			{
+				Config: testAccAuthResourceLdapConfigActiveDirectory,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ssl", "false"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.chase_referrals", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.active_directory", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.unix_attributes", "true"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.ignore_case", "false"),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				),
+			},
+			// Step 5: Import
+			{
+				ResourceName:      "f5os_auth.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+				// Import reads every ldap field from the device (including ones
+				// the config doesn't manage), so the whole block can't be
+				// compared with the config-built state; ImportStateCheck
+				// verifies the fields the last step configured instead.
 				ImportStateVerifyIgnore: []string{"remote_roles", "password_policy", "login_policy", "ldap"},
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected 1 imported state, got %d", len(states))
+					}
+					want := map[string]string{
+						"ldap.base_dn":          "dc=updated,dc=example,dc=com",
+						"ldap.bind_dn":          "cn=newadmin,dc=example,dc=com",
+						"ldap.ldap_version":     "3",
+						"ldap.ssl":              "false",
+						"ldap.chase_referrals":  "true",
+						"ldap.active_directory": "true",
+						"ldap.unix_attributes":  "true",
+						"ldap.ignore_case":      "false",
+					}
+					for attr, wantValue := range want {
+						if got := states[0].Attributes[attr]; got != wantValue {
+							return fmt.Errorf("imported %s = %q, want %q", attr, got, wantValue)
+						}
+					}
+					return nil
+				},
 			},
 		},
 	})
+}
+
+// TestAccAuthResourceLdapDestroy checks device defaults before baseline cleanup.
+// The bind password is never modified.
+func TestAccAuthResourceLdapDestroy(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	testAccPreCheck(t)
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Fatalf("create F5OS client: %v", err)
+	}
+	if !platformVersionAtLeast(client.PlatformVersion, "v2.0") {
+		t.Skipf("requires F5OS 2.0.0+, device reports %q", client.PlatformVersion)
+	}
+	auth := &AuthResource{client: client}
+	methods, err := auth.getAuthOrder(context.Background())
+	if err != nil {
+		t.Fatalf("read authentication order: %v", err)
+	}
+	if len(methods) == 0 || methods[0] != "local" {
+		t.Skip("authentication order must already have local first")
+	}
+	for _, method := range methods {
+		if !slices.Contains([]string{"local", "radius", "tacacs", "ldap"}, method) {
+			t.Skipf("cannot safely preserve authentication method %q", method)
+		}
+	}
+	baseline, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read LDAP baseline: %v", err)
+	}
+	if err := validateLdapTestBaseline(baseline); err != nil {
+		t.Skipf("cannot safely restore LDAP baseline: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := restoreLdapTestBaseline(client, baseline, true); err != nil {
+			t.Errorf("restore LDAP baseline: %v", err)
+		}
+		current, err := auth.getAuthOrder(context.Background())
+		if err != nil {
+			t.Errorf("read authentication order during cleanup: %v", err)
+			return
+		}
+		if !slices.Equal(current, methods) {
+			if err := client.SetAuthOrder(methods); err != nil {
+				t.Errorf("restore authentication order: %v", err)
+				return
+			}
+			current, err = auth.getAuthOrder(context.Background())
+			if err != nil || !slices.Equal(current, methods) {
+				t.Errorf("verify authentication order restoration: %v", err)
+			}
+		}
+	})
+
+	const ldapURI = "/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
+	for _, leaf := range []string{
+		"active_directory", "base", "binddn", "bind_timelimit", "timelimit",
+		"idle_timelimit", "ldap_version", "ssl", "chase-referrals",
+		"user-object-class", "group-object-class", "unix_attributes", "ignore-case",
+	} {
+		if err := client.DeleteRequest(ldapURI + "/" + leaf); err != nil {
+			t.Fatalf("capture LDAP defaults: reset %s: %v", leaf, err)
+		}
+	}
+	defaults, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("read LDAP defaults: %v", err)
+	}
+	if device2String(defaults.BaseDN) != "" || device2String(defaults.BindDN) != "" ||
+		!slices.Equal(defaults.UserObjectClass, []string{"posixAccount"}) ||
+		!slices.Equal(defaults.GroupObjectClass, []string{"posixGroup"}) {
+		t.Fatalf("unexpected LDAP defaults for base, bind DN, or object classes")
+	}
+	authOrder, err := json.Marshal(methods)
+	if err != nil {
+		t.Fatalf("serialize authentication order: %v", err)
+	}
+	config := strings.Replace(testAccAuthResourceLdapConfigUpdated,
+		`auth_order = ["local", "ldap"]`, "auth_order = "+string(authOrder), 1)
+
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(_ *terraform.State) error {
+			got, err := client.GetLdapConfig()
+			if err != nil {
+				return fmt.Errorf("read LDAP after destroy: %w", err)
+			}
+			if !reflect.DeepEqual(got.BaseDN, defaults.BaseDN) ||
+				!slices.Equal(got.UserObjectClass, defaults.UserObjectClass) ||
+				!slices.Equal(got.GroupObjectClass, defaults.GroupObjectClass) {
+				return errors.New("LDAP leaf-lists do not match device defaults after destroy")
+			}
+			for leaf, want := range ldapTestScalarValues(defaults) {
+				if gotValue := ldapTestScalarValues(got)[leaf]; !reflect.DeepEqual(gotValue, want) {
+					return fmt.Errorf("LDAP %s = %v after destroy, want device default %v", leaf, gotValue, want)
+				}
+			}
+			return nil
+		},
+		Steps: []tfresource.TestStep{{
+			Config: config,
+			Check: tfresource.ComposeAggregateTestCheckFunc(
+				testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				testAccCheckLdapApplied([]string{"posixAccount", "inetOrgPerson"}, []string{"posixGroup", "groupOfNames"}),
+			),
+		}},
+	})
+}
+
+// TestAccLdapClearLeafListOnDevice records what the device does when the
+// client clears each ldap leaf-list (an empty, non-nil list becomes a DELETE).
+// The device answers success in every case, but the outcome differs per leaf,
+// and the f5-openconfig-aaa-ldap YANG declares no default for any of them:
+//   - user-object-class is reset to ["posixAccount"], not emptied
+//   - group-object-class is reset to ["posixGroup"], not emptied
+//   - base is genuinely removed
+//
+// Safety: the ldap config is captured first and restored in t.Cleanup.
+func TestAccLdapClearLeafListOnDevice(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("TF_ACC not set; skipping acceptance test")
+	}
+	client, err := newTestClientFromEnv()
+	if err != nil {
+		t.Skipf("Cannot create f5os client: %v", err)
+	}
+	if !platformVersionAtLeast(client.PlatformVersion, "v2.0") {
+		t.Skipf("skipping: ldap object classes require F5OS 2.0.0+ but device reports %q", client.PlatformVersion)
+	}
+
+	baseline, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("Failed to read device baseline ldap config: %v", err)
+	}
+	if err := validateLdapTestBaseline(baseline); err != nil {
+		t.Skipf("cannot safely restore LDAP baseline: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := restoreLdapTestBaseline(client, baseline, false); err != nil {
+			t.Errorf("restore LDAP baseline: %v", err)
+		}
+	})
+
+	// Values chosen to differ from every default so a reset is distinguishable
+	// from "unchanged".
+	custom := &f5os.LdapConfig{
+		BaseDN:           "dc=clear-test,dc=example,dc=com",
+		UserObjectClass:  []string{"person", "organizationalPerson"},
+		GroupObjectClass: []string{"groupOfNames", "groupOfUniqueNames"},
+	}
+	if err := client.SetLdapConfig(custom); err != nil {
+		t.Fatalf("SetLdapConfig(custom) failed: %v", err)
+	}
+	got, err := client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("GetLdapConfig failed: %v", err)
+	}
+	base, err := ldapBaseDN(got.BaseDN)
+	if err != nil {
+		t.Fatalf("invalid LDAP base: %v", err)
+	}
+	if !slices.Equal(got.UserObjectClass, custom.UserObjectClass) ||
+		!slices.Equal(got.GroupObjectClass, custom.GroupObjectClass) ||
+		base != custom.BaseDN.(string) {
+		t.Fatalf("precondition: device has base=%v user=%v group=%v, want %+v", got.BaseDN, got.UserObjectClass, got.GroupObjectClass, custom)
+	}
+
+	cleared := &f5os.LdapConfig{
+		BaseDN:           []string{},
+		UserObjectClass:  []string{},
+		GroupObjectClass: []string{},
+	}
+	if err := client.SetLdapConfig(cleared); err != nil {
+		t.Fatalf("SetLdapConfig(cleared) failed: %v", err)
+	}
+	got, err = client.GetLdapConfig()
+	if err != nil {
+		t.Fatalf("GetLdapConfig failed: %v", err)
+	}
+
+	if want := []string{"posixAccount"}; !slices.Equal(got.UserObjectClass, want) {
+		t.Errorf("user-object-class after DELETE = %v, want device default %v", got.UserObjectClass, want)
+	}
+	if want := []string{"posixGroup"}; !slices.Equal(got.GroupObjectClass, want) {
+		t.Errorf("group-object-class after DELETE = %v, want device default %v", got.GroupObjectClass, want)
+	}
+	base, err = ldapBaseDN(got.BaseDN)
+	if err != nil {
+		t.Fatalf("invalid LDAP base after DELETE: %v", err)
+	}
+	if base != "" {
+		t.Errorf("base after DELETE = %q, want it removed", base)
+	}
+
+	// Clearing a leaf-list that is already absent must succeed (the device
+	// answers 204 for a DELETE of a missing leaf).
+	if err := client.SetLdapConfig(&f5os.LdapConfig{BaseDN: []string{}}); err != nil {
+		t.Errorf("clearing an already-absent base failed: %v", err)
+	}
 }
 
 const testAccAuthResourceLdapConfig = `
@@ -4937,8 +7813,60 @@ resource "f5os_auth" "test" {
   auth_order = ["local", "ldap"]
 
   ldap = {
+    base_dn            = "dc=example,dc=com"
+    bind_dn            = "cn=admin,dc=example,dc=com"
+    bind_timeout       = 10
+    read_timeout       = 30
+    idle_timeout       = 60
+    ldap_version       = 3
+    ssl                = true
+    chase_referrals    = false
+    active_directory   = false
+    unix_attributes    = false
+    ignore_case        = true
     user_object_class  = ["posixAccount"]
     group_object_class = ["posixGroup"]
+  }
+}
+`
+
+const testAccAuthResourceLdapConfigObjectClassesCleared = `
+resource "f5os_auth" "test" {
+  auth_order = ["local", "ldap"]
+
+  ldap = {
+    base_dn            = "dc=updated,dc=example,dc=com"
+    bind_dn            = "cn=newadmin,dc=example,dc=com"
+    bind_timeout       = 20
+    read_timeout       = 45
+    idle_timeout       = 90
+    ldap_version       = 3
+    ssl                = false
+    chase_referrals    = true
+    active_directory   = false
+    unix_attributes    = true
+    ignore_case        = false
+    user_object_class  = []
+    group_object_class = []
+  }
+}
+`
+
+// Active Directory mode: the device only accepts the object-class leaf-lists
+// when active_directory is false, so they are omitted here.
+const testAccAuthResourceLdapConfigActiveDirectory = `
+resource "f5os_auth" "test" {
+  auth_order = ["local", "ldap"]
+
+  ldap = {
+    base_dn          = "dc=updated,dc=example,dc=com"
+    bind_dn          = "cn=newadmin,dc=example,dc=com"
+    ldap_version     = 3
+    ssl              = false
+    chase_referrals  = true
+    active_directory = true
+    unix_attributes  = true
+    ignore_case      = false
   }
 }
 `
@@ -4948,8 +7876,187 @@ resource "f5os_auth" "test" {
   auth_order = ["local", "ldap"]
 
   ldap = {
+    base_dn            = "dc=updated,dc=example,dc=com"
+    bind_dn            = "cn=newadmin,dc=example,dc=com"
+    bind_timeout       = 20
+    read_timeout       = 45
+    idle_timeout       = 90
+    ldap_version       = 3
+    ssl                = false
+    chase_referrals    = true
+    active_directory   = false
+    unix_attributes    = true
+    ignore_case        = false
     user_object_class  = ["posixAccount", "inetOrgPerson"]
-    group_object_class = ["posixGroup"]
+    group_object_class = ["posixGroup", "groupOfNames"]
   }
 }
 `
+
+// ldapConfigStep returns a config whose common (scalar) ldap fields are set
+// from the supplied values.
+func ldapConfigStep(baseDN string, bindTimeout int) string {
+	return fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  ldap = {
+    base_dn      = %q
+    bind_timeout = %d
+    ldap_version = 3
+  }
+}
+`, baseDN, bindTimeout)
+}
+
+// TestUnitAuthResourceLdapCommonConfigMatchesDevice verifies that Create and
+// Update of the common ldap fields land on the (mock) device, using the same
+// device-vs-state comparison as the acceptance test.
+func TestUnitAuthResourceLdapCommonConfigMatchesDevice(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	setupLdapMock(t, map[string]interface{}{})
+	defer teardown()
+
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: ldapConfigStep("dc=example,dc=com", 10),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.base_dn", "dc=example,dc=com"),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				),
+			},
+			{
+				Config: ldapConfigStep("dc=updated,dc=com", 20),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.base_dn", "dc=updated,dc=com"),
+					tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.bind_timeout", "20"),
+					testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				),
+			},
+		},
+	})
+}
+
+// TestUnitAuthResourceLdapUpdateNotAppliedDetected simulates a device that
+// accepts the first ldap write but silently ignores later ones. The update
+// must not succeed quietly: either the provider's read-back reports the value
+// the device kept (Terraform rejects the result as inconsistent), or the
+// direct device comparison in testAccCheckLdapStateMatchesDevice does.
+func TestUnitAuthResourceLdapUpdateNotAppliedDetected(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	defer teardown()
+
+	device := map[string]interface{}{}
+	patches := 0
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/yang-data+json")
+		w.Header().Set("X-Auth-Token", "test-token")
+		_, _ = fmt.Fprintf(w, "%s", loadFixtureString("./fixtures/f5os_auth.json"))
+	})
+	mux.HandleFunc("/restconf/data/openconfig-platform:components/component=platform/state/description", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprintf(w, "%s", loadFixtureString("./fixtures/platform_state.json"))
+	})
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/yang-data+json")
+		_, _ = fmt.Fprint(w, `{"openconfig-system:config":{"authentication-method":["openconfig-aaa-types:LOCAL"]}}`)
+	})
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/config/authentication-method", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "GET":
+			w.Header().Set("Content-Type", "application/yang-data+json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"f5-openconfig-aaa-ldap:ldap": device})
+		case "PATCH":
+			patches++
+			if patches == 1 {
+				var payload map[string]map[string]interface{}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+					for k, v := range payload["f5-openconfig-aaa-ldap:ldap"] {
+						device[k] = v
+					}
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/restconf/data/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap/base", func(w http.ResponseWriter, r *http.Request) {
+		// The client PATCHes scalars before it PUTs the leaf-lists, so the
+		// first write round is the one where patches == 1.
+		if patches == 1 && r.Method == "PUT" {
+			var payload map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+				device["base"] = payload["f5-openconfig-aaa-ldap:base"]
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: ldapConfigStep("dc=example,dc=com", 10),
+				Check:  testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+			},
+			{
+				Config:      ldapConfigStep("dc=updated,dc=com", 20),
+				Check:       testAccCheckLdapStateMatchesDevice("f5os_auth.test"),
+				ExpectError: regexp.MustCompile(`inconsistent|terraform state does not match device`),
+			},
+		},
+	})
+}
+
+// TestUnitAuthResourceLdapEmptyObjectClassResetsToDefault verifies that an
+// empty object-class list is applied without an inconsistent-result error even
+// though the device answers with its default rather than an empty list.
+func TestUnitAuthResourceLdapEmptyObjectClassResetsToDefault(t *testing.T) {
+	testAccPreUnitCheck(t)
+	setupMockPlatformVersion(mux, "2.0.0")
+	setupLdapMock(t, map[string]interface{}{
+		"group-object-class": []interface{}{"posixGroup"},
+	})
+	defer teardown()
+
+	cfg := func(groups string) string {
+		return fmt.Sprintf(`
+resource "f5os_auth" "test" {
+  auth_order = ["local"]
+  ldap = {
+    user_object_class  = ["posixAccount"]
+    group_object_class = %s
+  }
+}
+`, groups)
+	}
+
+	tfresource.Test(t, tfresource.TestCase{
+		IsUnitTest:               true,
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: cfg(`["groupOfNames"]`),
+				Check:  tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.group_object_class.0", "groupOfNames"),
+			},
+			{
+				Config: cfg(`[]`),
+				Check:  tfresource.TestCheckResourceAttr("f5os_auth.test", "ldap.group_object_class.#", "0"),
+			},
+			{
+				// A refresh after the reset must not report drift.
+				Config:   cfg(`[]`),
+				PlanOnly: true,
+			},
+		},
+	})
+}

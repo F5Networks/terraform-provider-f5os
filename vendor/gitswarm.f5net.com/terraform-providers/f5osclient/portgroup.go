@@ -20,16 +20,60 @@ type PortGroupDDMConfig struct {
 	PollFrequency *int64 `json:"f5-ddm:ddm-poll-frequency,omitempty"`
 }
 
+type portGroupEntry struct {
+	PortGroupName string          `json:"portgroup_name"`
+	Config        PortGroupConfig `json:"config"`
+}
+
+func (entry *portGroupEntry) UnmarshalJSON(data []byte) error {
+	type plainEntry portGroupEntry
+	var parsed plainEntry
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return err
+	}
+	cfg := &parsed.Config
+	if cfg.DDM == nil || cfg.DDM.PollFrequency == nil {
+		var item map[string]interface{}
+		if err := json.Unmarshal(data, &item); err != nil {
+			return err
+		}
+		sources := []map[string]interface{}{}
+		if config, ok := item["config"].(map[string]interface{}); ok {
+			sources = append(sources, config)
+		}
+		sources = append(sources, item)
+
+		for _, source := range sources {
+			for _, ddmKey := range []string{"f5-ddm:ddm", "ddm"} {
+				ddm, ok := source[ddmKey].(map[string]interface{})
+				if !ok {
+					continue
+				}
+				targets := []map[string]interface{}{ddm}
+				if nested, ok := ddm["config"].(map[string]interface{}); ok {
+					targets = append(targets, nested)
+				}
+				for _, target := range targets {
+					for _, key := range []string{"f5-ddm:ddm-poll-frequency", "ddm-poll-frequency", "poll-frequency"} {
+						if value, ok := target[key].(float64); ok {
+							frequency := int64(value)
+							cfg.DDM = &PortGroupDDMConfig{PollFrequency: &frequency}
+							*entry = portGroupEntry(parsed)
+							return nil
+						}
+					}
+				}
+			}
+		}
+	}
+	*entry = portGroupEntry(parsed)
+	return nil
+}
+
 type portGroupResponse struct {
-	PortGroup []struct {
-		PortGroupName string          `json:"portgroup_name"`
-		Config        PortGroupConfig `json:"config"`
-	} `json:"f5-portgroup:portgroup"`
+	PortGroup  []portGroupEntry `json:"f5-portgroup:portgroup"`
 	PortGroups struct {
-		PortGroup []struct {
-			PortGroupName string          `json:"portgroup_name"`
-			Config        PortGroupConfig `json:"config"`
-		} `json:"portgroup"`
+		PortGroup []portGroupEntry `json:"portgroup"`
 	} `json:"f5-portgroup:portgroups"`
 }
 
@@ -39,9 +83,7 @@ func portGroupURI(name string) string {
 	return fmt.Sprintf("%s/portgroup=%s", uriPortGroups, url.PathEscape(name))
 }
 
-// GetPortGroup retrieves a hardware-defined rSeries port group using the raw
-// f5os client methods. This duplicates logic previously in the vendored
-// client but keeps test-only orchestration out of vendor.
+// GetPortGroup retrieves a hardware-defined rSeries port group.
 func (client *F5os) GetPortGroup(name string) (*PortGroupConfig, error) {
 	resp, err := client.GetRequest(portGroupURI(name))
 	if err != nil {
@@ -62,76 +104,6 @@ func (client *F5os) GetPortGroup(name string) (*PortGroupConfig, error) {
 
 	if cfg == nil {
 		return nil, fmt.Errorf("port group %q was not returned by the device", name)
-	}
-
-	// Flexible parsing for DDM poll frequency (optional)
-	if cfg.DDM == nil || cfg.DDM.PollFrequency == nil {
-		var raw map[string]interface{}
-		if err := json.Unmarshal(resp, &raw); err == nil {
-			var item map[string]interface{}
-			for _, rootKey := range []string{"f5-portgroup:portgroup", "portgroup", "f5-portgroup:portgroups", "portgroups"} {
-				if v, ok := raw[rootKey]; ok {
-					if list, ok := v.([]interface{}); ok && len(list) > 0 {
-						if m, ok := list[0].(map[string]interface{}); ok {
-							item = m
-							break
-						}
-					} else if m, ok := v.(map[string]interface{}); ok {
-						if subList, ok := m["portgroup"].([]interface{}); ok && len(subList) > 0 {
-							if sm, ok := subList[0].(map[string]interface{}); ok {
-								item = sm
-								break
-							}
-						} else {
-							item = m
-							break
-						}
-					}
-				}
-			}
-
-			if item != nil {
-				sources := []map[string]interface{}{}
-				if cfgMap, ok := item["config"].(map[string]interface{}); ok {
-					sources = append(sources, cfgMap)
-				}
-				sources = append(sources, item)
-
-				for _, src := range sources {
-					for _, ddmKey := range []string{"f5-ddm:ddm", "ddm"} {
-						if dVal, ok := src[ddmKey].(map[string]interface{}); ok {
-							targets := []map[string]interface{}{dVal}
-							if nested, ok := dVal["config"].(map[string]interface{}); ok {
-								targets = append(targets, nested)
-							}
-							for _, target := range targets {
-								for _, freqKey := range []string{"f5-ddm:ddm-poll-frequency", "ddm-poll-frequency", "poll-frequency"} {
-									if fVal, ok := target[freqKey]; ok {
-										if fNum, ok := fVal.(float64); ok {
-											fInt := int64(fNum)
-											if cfg.DDM == nil {
-												cfg.DDM = &PortGroupDDMConfig{}
-											}
-											cfg.DDM.PollFrequency = &fInt
-											break
-										}
-									}
-								}
-								if cfg.DDM != nil && cfg.DDM.PollFrequency != nil {
-									break
-								}
-							}
-						}
-						if cfg.DDM != nil && cfg.DDM.PollFrequency != nil {
-							break
-						}
-					}
-					if cfg.DDM != nil && cfg.DDM.PollFrequency != nil {
-						break
-					}
-				}
-			}
-		}
 	}
 
 	return cfg, nil
@@ -161,4 +133,59 @@ func (client *F5os) ClearPortGroupDDM(name string) error {
 	return nil
 }
 
+// GetPortGroups returns every port group on the device keyed by name. An
+// empty map is returned (without an error) when the device has no port
+// groups, for example a virtual edition.
+func (client *F5os) GetPortGroups() (map[string]PortGroupConfig, error) {
+	resp, err := client.GetRequest(uriPortGroups)
+	if err != nil {
+		return nil, fmt.Errorf("GET port groups failed: %w", err)
+	}
+	result := map[string]PortGroupConfig{}
+	if len(resp) == 0 {
+		return result, nil
+	}
 
+	var parsed portGroupResponse
+	if err := json.Unmarshal(resp, &parsed); err != nil {
+		return nil, fmt.Errorf("invalid JSON for port groups: %w", err)
+	}
+	// A 404 is reported by the client as a success with an error body.
+	for _, pg := range parsed.PortGroups.PortGroup {
+		cfg := pg.Config
+		if cfg.Name == "" {
+			cfg.Name = pg.PortGroupName
+		}
+		result[pg.PortGroupName] = cfg
+	}
+	return result, nil
+}
+
+// SetPortGroupsConfig writes several port groups in a single request. The
+// device validates the whole set together, which is required when adjacent
+// ports must share a mode (changing them one request at a time is rejected),
+// and applies it as one change, so a mode change reboots the device once.
+func (client *F5os) SetPortGroupsConfig(configs []PortGroupConfig) error {
+	if len(configs) == 0 {
+		return nil
+	}
+	type entry struct {
+		Name   string          `json:"portgroup_name"`
+		Config PortGroupConfig `json:"config"`
+	}
+	entries := make([]entry, 0, len(configs))
+	for _, cfg := range configs {
+		entries = append(entries, entry{Name: cfg.Name, Config: cfg})
+	}
+	body, err := json.Marshal(map[string]interface{}{
+		"f5-portgroup:portgroups": map[string]interface{}{"portgroup": entries},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal port groups payload: %w", err)
+	}
+	if _, err := client.PatchRequest(uriPortGroups, body); err != nil {
+		return fmt.Errorf("PATCH port groups failed: %w", err)
+	}
+	tflog.Info(context.Background(), fmt.Sprintf("PortGroups updated: count=%d", len(configs)))
+	return nil
+}

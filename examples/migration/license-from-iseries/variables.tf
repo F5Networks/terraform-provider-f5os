@@ -5,12 +5,12 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
  */
 
 # ---------------------------------------------------------------------------
-# There is no i-Series source field for any of these variables -- see
+# There is no iSeries source field for any of these variables -- see
 # https://registry.terraform.io/providers/F5Networks/f5os/latest/docs/guides/apply-license-from-iseries
-# "i-Series license keys are
-# not valid on r-Series" section. registration_key/addon_keys are new
+# "iSeries license keys are not valid on rSeries" section.
+# registration_key/addon_keys are new
 # registration keys obtained from F5 specifically for the target
-# r-Series appliance or Velos chassis; the i-Series device's own TMOS
+# rSeries appliance or Velos chassis; the iSeries device's own TMOS
 # license key(s) are never valid input here and are not read from the
 # Phase 1 extraction at all.
 #
@@ -19,13 +19,13 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
 #   addon_keys        = ["NNNWWWW-9PPPPKK"]
 # ---------------------------------------------------------------------------
 variable "registration_key" {
-  description = "The base registration key obtained from F5 for the target r-Series appliance or Velos chassis partition, applied via f5os_license.registration_key. This is a NEW key issued for this F5OS device -- an i-Series/TMOS license key is never valid here. See https://registry.terraform.io/providers/F5Networks/f5os/latest/docs/guides/apply-license-from-iseries."
+  description = "The base registration key obtained from F5 for the target rSeries appliance or Velos chassis partition, applied via f5os_license.registration_key. This is a NEW key issued for this F5OS device -- an iSeries/TMOS license key is never valid here. See https://registry.terraform.io/providers/F5Networks/f5os/latest/docs/guides/apply-license-from-iseries."
   type        = string
   sensitive   = true
 
   validation {
     condition     = length(trimspace(var.registration_key)) > 0
-    error_message = "var.registration_key must not be empty -- obtain a base registration key from F5 for the target r-Series/Velos device before applying this configuration."
+    error_message = "var.registration_key must not be empty -- obtain a base registration key from F5 for the target rSeries/Velos device before applying this configuration."
   }
 }
 

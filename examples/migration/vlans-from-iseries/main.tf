@@ -5,11 +5,11 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
  */
 
 # ---------------------------------------------------------------------------
-# Creates every VLAN discovered on a source BIG-IP i-Series device on the
+# Creates every VLAN discovered on a source BIG-IP iSeries device on the
 # F5OS (rSeries appliance or Velos chassis partition) layer, preserving
 # both the VLAN ID/tag and the name from the source device.
 #
-# This is Phase 3 of an i-Series -> r-Series (F5OS) migration workflow: it
+# This is Phase 3 of an iSeries -> rSeries (F5OS) migration workflow: it
 # consumes the VLAN portion of the JSON produced by
 # terraform-provider-bigip's `scripts/extract-sys-settings.sh` (Phase 1),
 # converted into the `vlans` map below via `scripts/vlans-from-iseries.sh`

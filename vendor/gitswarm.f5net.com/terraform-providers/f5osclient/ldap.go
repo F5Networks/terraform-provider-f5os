@@ -34,6 +34,15 @@ type LdapConfig struct {
 	IgnoreCase       interface{} `json:"ignore-case,omitempty"`
 }
 
+// LdapConfigFields identifies the LDAP common configuration fields to reset.
+type LdapConfigFields struct {
+	BaseDN, BindDN, BindPW                             bool
+	BindTimelimit, Timelimit, IdleTimelimit            bool
+	LDAPVersion, ChaseReferrals, SSL                   bool
+	ActiveDirectory, UserObjectClass, GroupObjectClass bool
+	UnixAttributes, IgnoreCase                         bool
+}
+
 type LdapServerConfig struct {
 	Address  string `json:"address"`
 	AuthPort *int64 `json:"f5-openconfig-aaa-ldap:auth-port,omitempty"`
@@ -249,6 +258,44 @@ func (client *F5os) GetLdapServer(serverGroup string, address string) (*LdapServ
 // --- LDAP common config helpers (merged from ldap_common_client.go) ---
 const uriAAALdap = "/openconfig-system:system/aaa/authentication/f5-openconfig-aaa-ldap:ldap"
 
+// ResetLdapConfig resets the selected common configuration fields to device defaults.
+func (client *F5os) ResetLdapConfig(fields LdapConfigFields) error {
+	leaves := []struct {
+		name     string
+		selected bool
+	}{
+		{"base", fields.BaseDN},
+		{"binddn", fields.BindDN},
+		{"bindpw", fields.BindPW},
+		{"bind_timelimit", fields.BindTimelimit},
+		{"timelimit", fields.Timelimit},
+		{"idle_timelimit", fields.IdleTimelimit},
+		{"ldap_version", fields.LDAPVersion},
+		{"chase-referrals", fields.ChaseReferrals},
+		{"ssl", fields.SSL},
+		{"active_directory", fields.ActiveDirectory},
+		{"user-object-class", fields.UserObjectClass},
+		{"group-object-class", fields.GroupObjectClass},
+		{"unix_attributes", fields.UnixAttributes},
+		{"ignore-case", fields.IgnoreCase},
+	}
+	for _, leaf := range leaves {
+		if leaf.selected {
+			if err := client.deleteLdapLeaf(leaf.name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (client *F5os) deleteLdapLeaf(leaf string) error {
+	if err := client.DeleteRequest(uriAAALdap + "/" + leaf); err != nil {
+		return fmt.Errorf("DELETE ldap %s failed: %w", leaf, err)
+	}
+	return nil
+}
+
 // GetLdapConfig reads the current LDAP container config from the device.
 // Returns the vendor's LdapConfig type so callers that expect that type
 // (e.g., ldapConfigToModel) can operate without additional conversion.
@@ -309,16 +356,80 @@ func (client *F5os) GetLdapConfig() (*LdapConfig, error) {
 }
 
 // SetLdapConfig updates the LDAP configuration on the device.
+//
+// Scalar leaves are written with PATCH. The leaf-lists (base,
+// user-object-class, group-object-class) are written separately with PUT
+// because PATCH merges leaf-list entries into the existing list, so a changed
+// value would be appended to the old one instead of replacing it.
 func (client *F5os) SetLdapConfig(config *LdapConfig) error {
-	payload := struct {
-		Ldap *LdapConfig `json:"f5-openconfig-aaa-ldap:ldap"`
-	}{Ldap: config}
-	body, err := json.Marshal(payload)
+	raw, err := json.Marshal(config)
 	if err != nil {
 		return fmt.Errorf("failed to marshal ldap config: %w", err)
 	}
-	if _, err := client.PatchRequest(uriAAALdap, body); err != nil {
-		return fmt.Errorf("PATCH ldap config failed: %w", err)
+	scalars := map[string]interface{}{}
+	if err := json.Unmarshal(raw, &scalars); err != nil {
+		return fmt.Errorf("failed to prepare ldap config: %w", err)
+	}
+	for _, leaf := range ldapLeafLists {
+		delete(scalars, leaf)
+	}
+
+	if len(scalars) > 0 {
+		body, err := json.Marshal(map[string]interface{}{"f5-openconfig-aaa-ldap:ldap": scalars})
+		if err != nil {
+			return fmt.Errorf("failed to marshal ldap config: %w", err)
+		}
+		if _, err := client.PatchRequest(uriAAALdap, body); err != nil {
+			return fmt.Errorf("PATCH ldap config failed: %w", err)
+		}
+	}
+
+	lists := map[string][]string{
+		"user-object-class":  config.UserObjectClass,
+		"group-object-class": config.GroupObjectClass,
+	}
+	switch base := config.BaseDN.(type) {
+	case string:
+		if base != "" {
+			lists["base"] = []string{base}
+		}
+	case []string:
+		lists["base"] = base
+	case []interface{}:
+		entries := make([]string, 0, len(base))
+		for _, e := range base {
+			entries = append(entries, fmt.Sprint(e))
+		}
+		lists["base"] = entries
+	}
+	for _, leaf := range ldapLeafLists {
+		values, ok := lists[leaf]
+		if !ok || values == nil {
+			continue
+		}
+		if err := client.replaceLdapLeafList(leaf, values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ldapLeafLists are the ldap leaves that are leaf-lists on the device.
+var ldapLeafLists = []string{"base", "user-object-class", "group-object-class"}
+
+// replaceLdapLeafList replaces the whole leaf-list with values, or removes it
+// when values is empty.
+func (client *F5os) replaceLdapLeafList(leaf string, values []string) error {
+	path := fmt.Sprintf("%s/%s", uriAAALdap, leaf)
+	if len(values) == 0 {
+		return client.deleteLdapLeaf(leaf)
+	}
+	body, err := json.Marshal(map[string][]string{"f5-openconfig-aaa-ldap:" + leaf: values})
+	if err != nil {
+		return fmt.Errorf("failed to marshal ldap %s: %w", leaf, err)
+	}
+	if _, err := client.PutRequest(path, body); err != nil {
+		return fmt.Errorf("PUT ldap %s failed: %w", leaf, err)
 	}
 	return nil
 }

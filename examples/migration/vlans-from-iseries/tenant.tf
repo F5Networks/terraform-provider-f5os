@@ -6,17 +6,17 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
 
 # ---------------------------------------------------------------------------
 # Deploys one F5OS tenant per BIG-IP instance discovered on the source
-# i-Series device, sized appropriately for its workload (CPU cores,
+# iSeries device, sized appropriately for its workload (CPU cores,
 # memory, and virtual disk size), with the VLANs migrated in Phase 3
 # attached and the management IP/gateway/prefix configured so the tenant
 # is reachable once running.
 #
-# This is Phase 6 of the i-Series -> r-Series (F5OS) migration workflow
+# This is Phase 6 of the iSeries -> rSeries (F5OS) migration workflow
 # (VLAN creation, Phase 3/main.tf; interface configuration, Phase
 # 4/interfaces.tf; and LAG configuration, Phase 5/lags.tf, are this
 # phase's prerequisites -- all in this same directory): unlike Phases
 # 3-5, there is no direct Phase 1 JSON source for a tenant's
-# cpu_cores/memory/virtual_disk_size -- TMOS's per-i-Series-appliance
+# cpu_cores/memory/virtual_disk_size -- TMOS's per-iSeries-appliance
 # resourcing does not map onto per-tenant sizing on F5OS the way
 # VLANs/interfaces/trunks do structurally. See
 # https://registry.terraform.io/providers/F5Networks/f5os/latest/docs/guides/deploy-tenants-from-iseries

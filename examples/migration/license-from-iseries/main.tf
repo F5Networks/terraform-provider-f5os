@@ -9,18 +9,18 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
 # chassis partition) via f5os_license, using a registration key obtained
 # from F5 specifically for this device.
 #
-# This is a licensing phase of an i-Series -> r-Series (F5OS) migration
+# This is a licensing phase of an iSeries -> rSeries (F5OS) migration
 # workflow, independent of (and can be applied in parallel with, or
 # before) the VLAN creation workflow in
 # examples/migration/vlans-from-iseries and the system-settings workflow
 # in examples/migration/system-settings-from-iseries: unlike those
 # phases, there is no source data to extract or convert from the
-# i-Series device -- the registration key is a brand-new credential
-# issued by F5 for this specific r-Series/Velos target, obtained
+# iSeries device -- the registration key is a brand-new credential
+# issued by F5 for this specific rSeries/Velos target, obtained
 # out-of-band before running `terraform apply` here. See
 # https://registry.terraform.io/providers/F5Networks/f5os/latest/docs/guides/apply-license-from-iseries
 # for the full workflow,
-# including why i-Series/TMOS license keys cannot be reused and how to
+# including why iSeries/TMOS license keys cannot be reused and how to
 # verify activation succeeded.
 #
 # terraform.tfvars.json.example shows the expected shape for every

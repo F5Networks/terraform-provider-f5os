@@ -3637,7 +3637,7 @@ var testAccTenantImageLargeTransferRemotePath = envOrDefault(
 // that is not already present on the DUT over HTTPS (see NOTE ON PROTOCOL
 // below), using a 600s timeout
 // (the minimum recommended for large image files per the "Upload BIG-IP
-// tenant image to r-Series" story's acceptance criteria: "Timeout configured
+// tenant image to rSeries" story's acceptance criteria: "Timeout configured
 // appropriately for large image files (600s+)"). Unlike the other Create
 // tests in this file, which mostly reuse testAccImageName (already cached on
 // most DUTs and therefore only exercise the "adopt existing image" code

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -27,6 +28,11 @@ const privateKeyOriginalAuthOrder = "original_auth_order"
 // privateKeyOriginalRoleGIDs is the private state key used to store the
 // device's pre-existing role GIDs so Delete can restore them.
 const privateKeyOriginalRoleGIDs = "original_role_gids"
+
+// privateKeyOriginalRoleLdapGroups is the private state key used to store the
+// device's pre-existing role ldap-group values ("" = unset) so Delete can
+// restore them.
+const privateKeyOriginalRoleLdapGroups = "original_role_ldap_groups"
 
 // privateStateSetter is satisfied by resp.Private on CreateResponse,
 // ReadResponse, and UpdateResponse.
@@ -254,16 +260,20 @@ func (r *AuthResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			},
 			"ldap": schema.SingleNestedAttribute{
 				MarkdownDescription: "Consolidated LDAP server configuration. " +
-					"Only fields you specify are managed; unspecified fields are left at device defaults.",
+					"Only fields you specify are managed; unspecified fields are left unchanged. " +
+					"On destroy or removal of the ldap block, managed fields are reset to device defaults, not their previous values. " +
+					"This includes clearing a managed bind password. Import populates readable device values in state, which are then treated as managed; bind_pw is not read or managed by import.",
 				Optional: true,
 				Attributes: map[string]schema.Attribute{
 					"base_dn": schema.StringAttribute{
-						MarkdownDescription: "Base distinguished name for LDAP searches.",
+						MarkdownDescription: "Base distinguished name for LDAP searches. Must not be empty; omit the attribute to leave it unmanaged. If the device has multiple base entries, Terraform reports them as drift; applying the configured value replaces the entire list.",
 						Optional:            true,
+						Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 					},
 					"bind_dn": schema.StringAttribute{
-						MarkdownDescription: "Bind distinguished name for LDAP connections.",
+						MarkdownDescription: "Bind distinguished name for LDAP connections. Must not be empty; omit the attribute to leave it unmanaged. If a managed bind DN is removed from the device, Terraform reports it as drift.",
 						Optional:            true,
+						Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 					},
 					"bind_pw": schema.StringAttribute{
 						MarkdownDescription: "Bind password for LDAP connections. This is a write-only field and cannot be read back from the device.",
@@ -291,7 +301,7 @@ func (r *AuthResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 						Optional:            true,
 					},
 					"ssl": schema.BoolAttribute{
-						MarkdownDescription: "Enable SSL/TLS for LDAP connections.",
+						MarkdownDescription: "Enable SSL/TLS for LDAP connections. `true` sets the device's ssl mode to `on` and `false` to `off`; a device set to `start_tls` is read back as `true`.",
 						Optional:            true,
 					},
 					"active_directory": schema.BoolAttribute{
@@ -299,12 +309,12 @@ func (r *AuthResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 						Optional:            true,
 					},
 					"user_object_class": schema.ListAttribute{
-						MarkdownDescription: "Object classes used when searching for LDAP user objects (e.g. [\"posixAccount\"]). Only supported on F5OS >= 2.0.0.",
+						MarkdownDescription: "Object classes used when searching for LDAP user objects (e.g. [\"posixAccount\"]). An empty list resets the device to its default. Only supported on F5OS >= 2.0.0.",
 						Optional:            true,
 						ElementType:         types.StringType,
 					},
 					"group_object_class": schema.ListAttribute{
-						MarkdownDescription: "Object classes used when searching for LDAP group objects (e.g. [\"posixGroup\"]). Only supported on F5OS >= 2.0.0.",
+						MarkdownDescription: "Object classes used when searching for LDAP group objects (e.g. [\"posixGroup\"]). An empty list resets the device to its default. Only supported on F5OS >= 2.0.0.",
 						Optional:            true,
 						ElementType:         types.StringType,
 					},
@@ -333,7 +343,16 @@ func (r *AuthResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 								int64validator.AtLeast(1),
 							},
 						},
-						"ldap_group": schema.StringAttribute{Optional: true},
+						"ldap_group": schema.StringAttribute{
+							MarkdownDescription: "LDAP group filter (for example `cn=f5_admins`) used for remote authentication of this role. " +
+								"If set, it supersedes `remote_gid` for LDAP only and must not be empty. When omitted, the value on the device is kept. " +
+								"Removing a role that Terraform wrote an LDAP group to from `remote_roles` clears its LDAP group; roles Terraform never wrote to (for example, roles that only appeared after import) are left unchanged. For roles still managed at destroy, the original value is restored, even if the group was omitted or changed outside Terraform.",
+							Optional: true,
+							Computed: true,
+							Validators: []validator.String{
+								stringvalidator.LengthAtLeast(1),
+							},
+						},
 					},
 				},
 			},
@@ -407,7 +426,7 @@ func (r *AuthResource) Create(ctx context.Context, req resource.CreateRequest, r
 					gidPtr = &v
 				}
 				tflog.Debug(ctx, "Creating role config", map[string]any{"rolename": rolename, "gid": gidPtr})
-				if err := r.createRoleConfig(ctx, rolename, gidPtr); err != nil {
+				if err := r.createRoleConfig(ctx, rolename, gidPtr, roleLdapGroupPtr(rr)); err != nil {
 					resp.Diagnostics.AddError("Failed to create role config",
 						fmt.Sprintf("Error configuring role %s: %v", rolename, err))
 					return
@@ -601,6 +620,11 @@ func (r *AuthResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	var state AuthResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	// Update authentication order if specified
 	if !plan.AuthOrder.IsNull() && !plan.AuthOrder.IsUnknown() {
@@ -616,22 +640,79 @@ func (r *AuthResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		}
 	}
 
-	// Update role configurations if specified
+	var roles []authRemoteRoleModel
 	if !plan.RemoteRoles.IsNull() && !plan.RemoteRoles.IsUnknown() {
-		var roles []authRemoteRoleModel
 		resp.Diagnostics.Append(plan.RemoteRoles.ElementsAs(ctx, &roles, false)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
+	}
+	if plan.RemoteRoles.IsUnknown() {
+		resp.Diagnostics.AddError("Failed to update role configuration", "The planned remote roles are unknown.")
+		return
+	}
 
-		// If the user added new roles that weren't in the original
-		// Create snapshot, capture their device-side GIDs now before
-		// we overwrite them, so Delete can restore them later.
-		resp.Diagnostics.Append(r.ensureRoleGIDsSnapshotted(ctx, req.Private, resp.Private, roles)...)
+	var previousRoles []authRemoteRoleModel
+	if state.RemoteRoles.IsUnknown() {
+		resp.Diagnostics.AddError("Failed to update role configuration", "The previous remote roles are unknown.")
+		return
+	}
+	if !state.RemoteRoles.IsNull() && !state.RemoteRoles.IsUnknown() {
+		resp.Diagnostics.Append(state.RemoteRoles.ElementsAs(ctx, &previousRoles, false)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
+	}
+	plannedNames := make(map[string]bool, len(roles))
+	for _, role := range roles {
+		if role.Rolename.IsNull() || role.Rolename.IsUnknown() {
+			resp.Diagnostics.AddError("Failed to update role configuration", "A planned role name is null or unknown.")
+			return
+		}
+		plannedNames[role.Rolename.ValueString()] = true
+	}
+	for _, role := range previousRoles {
+		if role.Rolename.IsNull() || role.Rolename.IsUnknown() {
+			resp.Diagnostics.AddError("Failed to update role configuration", "A previous role name is null or unknown.")
+			return
+		}
+	}
+	// Only roles with an ldap-group snapshot were written by Terraform. After
+	// import, state lists every device role, so unmanaged roles are skipped.
+	managedLdapRoles := make(map[string]bool)
+	ldapSnapData, d := req.Private.GetKey(ctx, privateKeyOriginalRoleLdapGroups)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if ldapSnapData != nil {
+		var ldapSnap map[string]string
+		if err := json.Unmarshal(ldapSnapData, &ldapSnap); err != nil {
+			resp.Diagnostics.AddError("Failed to deserialize existing role ldap group snapshot", err.Error())
+			return
+		}
+		for name := range ldapSnap {
+			managedLdapRoles[name] = true
+		}
+	}
+	var removedNames []string
+	for _, role := range previousRoles {
+		name := role.Rolename.ValueString()
+		if !plannedNames[name] && managedLdapRoles[name] {
+			if err := r.client.ClearRoleLdapGroup(name); err != nil {
+				resp.Diagnostics.AddError("Failed to clear removed role LDAP group",
+					fmt.Sprintf("Error clearing LDAP group for role %s: %v", name, err))
+				return
+			}
+			removedNames = append(removedNames, name)
+		}
+	}
 
+	if len(roles) > 0 || len(removedNames) > 0 {
+		resp.Diagnostics.Append(r.ensureRoleGIDsSnapshotted(ctx, req.Private, resp.Private, roles, removedNames)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 		for _, role := range roles {
 			rolename := role.Rolename.ValueString()
 			var gidPtr *int64
@@ -640,7 +721,7 @@ func (r *AuthResource) Update(ctx context.Context, req resource.UpdateRequest, r
 				gidPtr = &gid
 			}
 
-			if err := r.updateRoleConfig(ctx, rolename, gidPtr); err != nil {
+			if err := r.updateRoleConfig(ctx, rolename, gidPtr, roleLdapGroupPtr(role)); err != nil {
 				resp.Diagnostics.AddError(fmt.Sprintf("Failed to update role %s", rolename), err.Error())
 				return
 			}
@@ -687,8 +768,29 @@ func (r *AuthResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		}
 	}
 
-	// Update LDAP config if specified
-	if !plan.Ldap.IsNull() && !plan.Ldap.IsUnknown() {
+	if plan.Ldap.IsNull() {
+		var state AuthResourceModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if state.Ldap.IsUnknown() {
+			resp.Diagnostics.AddError("Failed to reset LDAP configuration", "LDAP state is unknown; retry the update after resolving the state.")
+			return
+		}
+		if !state.Ldap.IsNull() {
+			var ldapModel ldapConfigModel
+			resp.Diagnostics.Append(state.Ldap.As(ctx, &ldapModel, basetypes.ObjectAsOptions{})...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			if err := r.resetLdapConfig(&ldapModel); err != nil {
+				resp.Diagnostics.AddError("Failed to reset LDAP configuration",
+					fmt.Sprintf("LDAP cleanup may be incomplete. Retry the update after resolving the error: %v", err))
+				return
+			}
+		}
+	} else if !plan.Ldap.IsUnknown() {
 		var ldapModel ldapConfigModel
 		resp.Diagnostics.Append(plan.Ldap.As(ctx, &ldapModel, basetypes.ObjectAsOptions{})...)
 		if resp.Diagnostics.HasError() {
@@ -740,71 +842,42 @@ func (r *AuthResource) Update(ctx context.Context, req resource.UpdateRequest, r
 }
 
 func (r *AuthResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	// Restore the original auth order that was saved during Create, rather
-	// than deleting the authentication-method array entirely. This avoids
-	// nuking auth config that existed before Terraform managed it.
-	origData, diags := req.Private.GetKey(ctx, privateKeyOriginalAuthOrder)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// cleanupErr captures the final error from the auth_order cleanup so it
-	// can be surfaced as a diagnostic. Unlike role-GID restoration (which is
-	// best-effort), failing to clear/restore auth_order must fail the destroy:
-	// otherwise Terraform removes the resource from state while the device is
-	// left with the Terraform-managed auth_order still applied (a dirty
-	// device with no error surfaced). Keeping the resource in state lets the
-	// user retry the destroy once connectivity/permissions are restored.
-	var cleanupErr error
-
-	if origData != nil {
-		var origMethods []string
-		if err := json.Unmarshal(origData, &origMethods); err != nil {
-			// Corrupt private state: we cannot restore the original order, so
-			// fall back to clearing the leaf entirely.
-			tflog.Warn(ctx, "failed to deserialize original auth order from private state, falling back to delete",
-				map[string]any{"error": err.Error()})
-			if err := r.deleteAuthOrder(ctx); err != nil {
-				cleanupErr = fmt.Errorf("failed deleting auth order: %w", err)
-			}
-		} else {
-			if restoreErr := r.restoreAuthOrder(ctx, origMethods); restoreErr != nil {
-				// Restore failed; fall back to clearing the leaf. Surface the
-				// clear error if that also fails.
-				tflog.Warn(ctx, "failed restoring original auth order, falling back to delete",
-					map[string]any{"error": restoreErr.Error(), "methods": origMethods})
-				if err := r.deleteAuthOrder(ctx); err != nil {
-					cleanupErr = fmt.Errorf("failed restoring original auth order (%v) and fallback delete also failed: %w", restoreErr, err)
+	var state AuthResourceModel
+	stateDiags := req.State.Get(ctx, &state)
+	resp.Diagnostics.Append(stateDiags...)
+	if !stateDiags.HasError() {
+		if state.Ldap.IsUnknown() {
+			resp.Diagnostics.AddError("Failed to reset LDAP configuration", "LDAP state is unknown; the resource has been retained.")
+		} else if !state.Ldap.IsNull() {
+			var ldap ldapConfigModel
+			ldapDiags := state.Ldap.As(ctx, &ldap, basetypes.ObjectAsOptions{})
+			resp.Diagnostics.Append(ldapDiags...)
+			if !ldapDiags.HasError() {
+				if err := r.resetLdapConfig(&ldap); err != nil {
+					resp.Diagnostics.AddError("Failed to reset LDAP configuration",
+						fmt.Sprintf("LDAP cleanup may be incomplete; the resource has been retained. Retry destroy after resolving the error: %v", err))
 				}
 			}
 		}
-	} else {
-		// No original auth order saved (device had no auth_order configured
-		// at Create time, or the resource predates snapshotting). Clear the
-		// Terraform-managed auth_order to restore the unset baseline.
-		tflog.Warn(ctx, "No original auth order in private state, falling back to delete")
-		if err := r.deleteAuthOrder(ctx); err != nil {
-			cleanupErr = fmt.Errorf("failed deleting auth order: %w", err)
-		}
 	}
 
-	// If auth_order cleanup failed, surface it and abort the destroy so the
-	// resource remains in state for a retry. Do not remove the resource.
-	if cleanupErr != nil {
-		resp.Diagnostics.AddError(
-			"Failed to clean up auth_order during destroy",
-			fmt.Sprintf("The device may still have the Terraform-managed authentication order applied. "+
-				"The resource has been kept in state; re-run destroy once the device is reachable. Error: %v", cleanupErr),
-		)
-		return
+	origData, diags := req.Private.GetKey(ctx, privateKeyOriginalAuthOrder)
+	resp.Diagnostics.Append(diags...)
+	if !diags.HasError() {
+		if err := r.cleanupAuthOrderOnDelete(ctx, origData); err != nil {
+			resp.Diagnostics.AddError(
+				"Failed to clean up auth_order during destroy",
+				fmt.Sprintf("The device may still have the Terraform-managed authentication order applied. "+
+					"The resource has been kept in state; re-run destroy once the device is reachable. Error: %v", err),
+			)
+		}
 	}
 
 	// Restore the original role GIDs that were saved during Create/Import,
 	// so destroy does not leave modified GIDs on the device.
 	origRoleData, diags := req.Private.GetKey(ctx, privateKeyOriginalRoleGIDs)
 	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
+	if diags.HasError() {
 		return
 	}
 
@@ -837,10 +910,116 @@ func (r *AuthResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		tflog.Warn(ctx, "No original role GIDs in private state, skipping role restoration")
 	}
 
+	// Restore the original role ldap groups the same way. Roles absent from
+	// the snapshot (state written before ldap_group support) are left alone.
+	origLdapData, diags := req.Private.GetKey(ctx, privateKeyOriginalRoleLdapGroups)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if origLdapData != nil {
+		var origGroups map[string]string
+		if err := json.Unmarshal(origLdapData, &origGroups); err != nil {
+			tflog.Warn(ctx, "failed to deserialize original role ldap groups from private state, skipping restoration",
+				map[string]any{"error": err.Error()})
+		} else {
+			r.restoreRoleLdapGroups(ctx, origGroups)
+		}
+	}
+
 	// Password policy is left as-is on destroy (no-op). The device always has
 	// a password policy; reverting to weaker defaults would be a security risk.
 
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.State.RemoveResource(ctx)
+}
+
+func (r *AuthResource) cleanupAuthOrderOnDelete(ctx context.Context, origData []byte) error {
+	if origData != nil {
+		var origMethods []string
+		if err := json.Unmarshal(origData, &origMethods); err != nil {
+			tflog.Warn(ctx, "failed to deserialize original auth order from private state, falling back to delete",
+				map[string]any{"error": err.Error()})
+		} else {
+			if restoreErr := r.restoreAuthOrder(ctx, origMethods); restoreErr != nil {
+				tflog.Warn(ctx, "failed restoring original auth order, falling back to delete",
+					map[string]any{"error": restoreErr.Error(), "methods": origMethods})
+				if err := r.deleteAuthOrder(ctx); err != nil {
+					return fmt.Errorf("failed restoring original auth order (%v) and fallback delete also failed: %w", restoreErr, err)
+				}
+			}
+			return nil
+		}
+	} else {
+		tflog.Warn(ctx, "No original auth order in private state, falling back to delete")
+	}
+	if err := r.deleteAuthOrder(ctx); err != nil {
+		return fmt.Errorf("failed deleting auth order: %w", err)
+	}
+	return nil
+}
+
+// resetLdapConfig removes managed leaves so the device restores its defaults.
+func (r *AuthResource) resetLdapConfig(config *ldapConfigModel) error {
+	var selection f5os.LdapConfigFields
+	fields := []struct {
+		name     string
+		value    attr.Value
+		selected *bool
+	}{
+		{"base_dn", config.BaseDN, &selection.BaseDN},
+		{"bind_dn", config.BindDN, &selection.BindDN},
+		{"bind_pw", config.BindPW, &selection.BindPW},
+		{"bind_timeout", config.BindTimeout, &selection.BindTimelimit},
+		{"read_timeout", config.ReadTimeout, &selection.Timelimit},
+		{"idle_timeout", config.IdleTimeout, &selection.IdleTimelimit},
+		{"ldap_version", config.LDAPVersion, &selection.LDAPVersion},
+		{"chase_referrals", config.ChaseReferrals, &selection.ChaseReferrals},
+		{"ssl", config.SSL, &selection.SSL},
+		{"active_directory", config.ActiveDirectory, &selection.ActiveDirectory},
+		{"user_object_class", config.UserObjectClass, &selection.UserObjectClass},
+		{"group_object_class", config.GroupObjectClass, &selection.GroupObjectClass},
+		{"unix_attributes", config.UnixAttributes, &selection.UnixAttributes},
+		{"ignore_case", config.IgnoreCase, &selection.IgnoreCase},
+	}
+	for _, field := range fields {
+		if field.value.IsUnknown() {
+			return fmt.Errorf("LDAP %s is unknown in state", field.name)
+		}
+		*field.selected = !field.value.IsNull()
+	}
+	return r.client.ResetLdapConfig(selection)
+}
+
+func (r *AuthResource) restoreRoleLdapGroups(ctx context.Context, origGroups map[string]string) {
+	var current map[string]f5os.RoleDetails
+	for _, group := range origGroups {
+		if group == "" {
+			var err error
+			current, err = r.listRoleDetails(ctx)
+			if err != nil {
+				tflog.Warn(ctx, "failed to read role ldap groups before restoration; attempting clears",
+					map[string]any{"error": err.Error()})
+			}
+			break
+		}
+	}
+	for rolename, group := range origGroups {
+		if group == "" {
+			if current != nil && current[rolename].LdapGroup == "" {
+				continue
+			}
+			if err := r.client.ClearRoleLdapGroup(rolename); err != nil {
+				tflog.Warn(ctx, "failed clearing role ldap-group",
+					map[string]any{"rolename": rolename, "error": err.Error()})
+			}
+		} else if err := r.client.SetRoleConfigWithLdapGroup(rolename, nil, &group); err != nil {
+			tflog.Warn(ctx, "failed restoring original role ldap-group",
+				map[string]any{"rolename": rolename, "ldap_group": group, "error": err.Error()})
+		}
+	}
 }
 
 func (r *AuthResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -878,8 +1057,8 @@ func (r *AuthResource) getAuthOrder(ctx context.Context) ([]string, error) {
 }
 
 //go:cover ignore
-func (r *AuthResource) listRoles(ctx context.Context) (map[string]int, error) {
-	return r.client.GetRoles()
+func (r *AuthResource) listRoleDetails(ctx context.Context) (map[string]f5os.RoleDetails, error) {
+	return r.client.GetRoleDetails()
 }
 
 // snapshotAuthOrder reads the current auth_order from the device and saves it
@@ -916,38 +1095,54 @@ func (r *AuthResource) snapshotRoleGIDs(ctx context.Context, private privateStat
 		return diags
 	}
 
-	allRoles, err := r.listRoles(ctx)
+	allRoles, err := r.listRoleDetails(ctx)
 	if err != nil {
 		diags.AddError("Failed to read original role GIDs from device", err.Error())
 		return diags
 	}
 
 	// Build a map of only the roles the user declared, with their
-	// current GIDs on the device. Roles that don't exist yet get
-	// GID 0 (the device default / unset state).
+	// current GIDs and ldap groups on the device. Roles that don't exist yet
+	// get GID 0 / "" (the device default / unset state).
 	snapshot := make(map[string]int, len(roleNames))
+	ldapSnapshot := make(map[string]string, len(roleNames))
 	for _, name := range roleNames {
-		snapshot[name] = allRoles[name] // 0 if not present
+		snapshot[name] = allRoles[name].RemoteGID
+		ldapSnapshot[name] = allRoles[name].LdapGroup
 	}
 
-	data, err := json.Marshal(snapshot)
+	diags.Append(setRoleSnapshots(ctx, private, snapshot, ldapSnapshot)...)
+	return diags
+}
+
+// setRoleSnapshots saves the role GID and ldap-group snapshots to private state.
+func setRoleSnapshots(ctx context.Context, private privateStateSetter, gids map[string]int, ldapGroups map[string]string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	data, err := json.Marshal(gids)
 	if err != nil {
 		diags.AddError("Failed to serialize original role GIDs", err.Error())
 		return diags
 	}
 	diags.Append(private.SetKey(ctx, privateKeyOriginalRoleGIDs, data)...)
+	if diags.HasError() {
+		return diags
+	}
+	ldapData, err := json.Marshal(ldapGroups)
+	if err != nil {
+		diags.AddError("Failed to serialize original role ldap groups", err.Error())
+		return diags
+	}
+	diags.Append(private.SetKey(ctx, privateKeyOriginalRoleLdapGroups, ldapData)...)
 	if !diags.HasError() {
-		tflog.Debug(ctx, "Saved original role GIDs to private state", map[string]any{"original": snapshot})
+		tflog.Debug(ctx, "Saved original role settings to private state",
+			map[string]any{"gids": gids, "ldap_groups": ldapGroups})
 	}
 	return diags
 }
 
-// ensureRoleGIDsSnapshotted reads the existing role GID snapshot from
-// private state and checks whether any of the planned roles are missing
-// from it. For any new roles (added to the config after initial Create),
-// it reads their current device-side GIDs and merges them into the
-// snapshot so Delete can restore them.
-func (r *AuthResource) ensureRoleGIDsSnapshotted(ctx context.Context, privateReader privateStateGetter, privateWriter privateStateSetter, roles []authRemoteRoleModel) diag.Diagnostics {
+// ensureRoleGIDsSnapshotted captures missing original values and retires LDAP
+// snapshots for roles removed from the configuration.
+func (r *AuthResource) ensureRoleGIDsSnapshotted(ctx context.Context, privateReader privateStateGetter, privateWriter privateStateSetter, roles []authRemoteRoleModel, removedNames []string) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	// Read the existing snapshot.
@@ -965,6 +1160,20 @@ func (r *AuthResource) ensureRoleGIDsSnapshotted(ctx context.Context, privateRea
 		}
 	}
 
+	// The ldap-group snapshot may be absent for state written by older versions.
+	existingLdapData, d := privateReader.GetKey(ctx, privateKeyOriginalRoleLdapGroups)
+	diags.Append(d...)
+	if diags.HasError() {
+		return diags
+	}
+	existingLdap := make(map[string]string)
+	if existingLdapData != nil {
+		if err := json.Unmarshal(existingLdapData, &existingLdap); err != nil {
+			diags.AddError("Failed to deserialize existing role ldap group snapshot", err.Error())
+			return diags
+		}
+	}
+
 	// Find role names in the plan that are not yet in the snapshot.
 	var newNames []string
 	for _, rr := range roles {
@@ -972,35 +1181,41 @@ func (r *AuthResource) ensureRoleGIDsSnapshotted(ctx context.Context, privateRea
 			continue
 		}
 		name := rr.Rolename.ValueString()
-		if _, ok := existing[name]; !ok {
+		_, hasGID := existing[name]
+		_, hasLDAP := existingLdap[name]
+		if !hasGID || !hasLDAP {
 			newNames = append(newNames, name)
 		}
 	}
 
-	if len(newNames) == 0 {
+	if len(newNames) > 0 {
+		allRoles, err := r.listRoleDetails(ctx)
+		if err != nil {
+			diags.AddError("Failed to read role settings from device for snapshot update", err.Error())
+			return diags
+		}
+		for _, name := range newNames {
+			if _, ok := existing[name]; !ok {
+				existing[name] = allRoles[name].RemoteGID
+			}
+			if _, ok := existingLdap[name]; !ok {
+				existingLdap[name] = allRoles[name].LdapGroup
+			}
+		}
+	}
+	changed := len(newNames) > 0
+	for _, name := range removedNames {
+		if _, ok := existingLdap[name]; ok {
+			delete(existingLdap, name)
+			changed = true
+		}
+	}
+	if !changed {
 		return diags
 	}
 
-	// Read the current device GIDs for the new roles.
-	allRoles, err := r.listRoles(ctx)
-	if err != nil {
-		diags.AddError("Failed to read role GIDs from device for snapshot update", err.Error())
-		return diags
-	}
-	for _, name := range newNames {
-		existing[name] = allRoles[name] // 0 if not present on device
-	}
-
-	// Write the merged snapshot back.
-	data, err := json.Marshal(existing)
-	if err != nil {
-		diags.AddError("Failed to serialize updated role GID snapshot", err.Error())
-		return diags
-	}
-	diags.Append(privateWriter.SetKey(ctx, privateKeyOriginalRoleGIDs, data)...)
-	if !diags.HasError() {
-		tflog.Debug(ctx, "Merged new role GIDs into snapshot", map[string]any{"new_roles": newNames, "snapshot": existing})
-	}
+	// Write the merged snapshots back.
+	diags.Append(setRoleSnapshots(ctx, privateWriter, existing, existingLdap)...)
 	return diags
 }
 
@@ -1010,10 +1225,20 @@ func (r *AuthResource) createAuthOrder(ctx context.Context, methods []string) er
 	return r.client.SetAuthOrder(methods)
 }
 
-// createRoleConfig creates a role with specific gid
-func (r *AuthResource) createRoleConfig(ctx context.Context, rolename string, gid *int64) error {
-	tflog.Debug(ctx, "Creating role config", map[string]any{"rolename": rolename, "gid": gid})
-	return r.client.SetRoleConfig(rolename, gid)
+// roleLdapGroupPtr returns the role's configured ldap_group, or nil when it is
+// null or unknown (left untouched on the device).
+func roleLdapGroupPtr(rr authRemoteRoleModel) *string {
+	if rr.LDAPGroup.IsNull() || rr.LDAPGroup.IsUnknown() {
+		return nil
+	}
+	v := rr.LDAPGroup.ValueString()
+	return &v
+}
+
+// createRoleConfig creates a role with specific gid and ldap group
+func (r *AuthResource) createRoleConfig(ctx context.Context, rolename string, gid *int64, ldapGroup *string) error {
+	tflog.Debug(ctx, "Creating role config", map[string]any{"rolename": rolename, "gid": gid, "ldap_group": ldapGroup})
+	return r.client.SetRoleConfigWithLdapGroup(rolename, gid, ldapGroup)
 }
 
 //go:cover ignore
@@ -1031,7 +1256,7 @@ func (r *AuthResource) readAuthOrder(ctx context.Context, state *AuthResourceMod
 
 //go:cover ignore
 func (r *AuthResource) readRoleConfig(ctx context.Context, state *AuthResourceModel) error {
-	roles, err := r.listRoles(ctx)
+	roles, err := r.listRoleDetails(ctx)
 	if err != nil {
 		return err
 	}
@@ -1052,16 +1277,19 @@ func (r *AuthResource) readRoleConfig(ctx context.Context, state *AuthResourceMo
 		}
 	}
 
-	var roleModels []authRemoteRoleModel
-	for name, gid := range roles {
+	roleModels := make([]authRemoteRoleModel, 0)
+	for name, details := range roles {
 		// Only include roles the user declared in their config. During import,
 		// configuredNames is empty (no prior state), so include all roles.
-		if len(configuredNames) > 0 && !configuredNames[name] {
+		if !state.RemoteRoles.IsNull() && !configuredNames[name] {
 			continue
 		}
 		item := authRemoteRoleModel{Rolename: types.StringValue(name)}
-		if gid > 0 {
-			item.RemoteGID = types.Int64Value(int64(gid))
+		if details.RemoteGID > 0 {
+			item.RemoteGID = types.Int64Value(int64(details.RemoteGID))
+		}
+		if details.LdapGroup != "" {
+			item.LDAPGroup = types.StringValue(details.LdapGroup)
 		}
 		roleModels = append(roleModels, item)
 	}
@@ -1084,10 +1312,10 @@ func (r *AuthResource) updateAuthOrder(ctx context.Context, methods []string) er
 	return r.client.SetAuthOrder(methods)
 }
 
-// updateRoleConfig updates a role with specific gid
-func (r *AuthResource) updateRoleConfig(ctx context.Context, rolename string, gid *int64) error {
-	tflog.Debug(ctx, "Updating role config", map[string]any{"rolename": rolename, "gid": gid})
-	return r.client.SetRoleConfig(rolename, gid)
+// updateRoleConfig updates a role with specific gid and ldap group
+func (r *AuthResource) updateRoleConfig(ctx context.Context, rolename string, gid *int64, ldapGroup *string) error {
+	tflog.Debug(ctx, "Updating role config", map[string]any{"rolename": rolename, "gid": gid, "ldap_group": ldapGroup})
+	return r.client.SetRoleConfigWithLdapGroup(rolename, gid, ldapGroup)
 }
 
 // restoreAuthOrder restores the authentication method order to a previous state
@@ -1769,8 +1997,7 @@ func (r *AuthResource) readLdapConfig(ctx context.Context, state *AuthResourceMo
 	}
 
 	// Normal read: preserve state but refresh list fields from device.
-	// Note: We only refresh leaf-lists (user_object_class, group_object_class)
-	// from the device. Other fields are left as-is from state to avoid
+	// Only fields already present in state are refreshed, to avoid
 	// re-populating device defaults that the user didn't explicitly configure.
 	// bind_pw is never refreshed from device (write-only).
 	var current ldapConfigModel
@@ -1779,64 +2006,57 @@ func (r *AuthResource) readLdapConfig(ctx context.Context, state *AuthResourceMo
 		return diags
 	}
 
-	// Refresh list fields from device to surface out-of-band drift.
-	// The device uses PATCH/merge semantics, so the device list may contain
-	// pre-existing values + our configured values. We preserve our configured
-	// values from state (subset of device list) to avoid polluting state with
-	// unmanaged device defaults, while still detecting if our values were evicted.
-	if !current.UserObjectClass.IsNull() {
-		// Get the values we configured from state
-		var configuredUsers []string
-		diags.Append(current.UserObjectClass.ElementsAs(ctx, &configuredUsers, false)...)
-		if diags.HasError() {
-			return diags
-		}
-		// Filter device list to only include values we know we configured
-		// (as a subset). This detects eviction (complete absence) while
-		// avoiding pollution from unmanaged device defaults.
-		var filteredUsers []string
-		configuredSet := make(map[string]bool)
-		for _, u := range configuredUsers {
-			configuredSet[u] = true
-		}
-		for _, deviceVal := range config.UserObjectClass {
-			if configuredSet[deviceVal] {
-				filteredUsers = append(filteredUsers, deviceVal)
-			}
-		}
-		// If any configured values are missing from device, that's drift.
-		// Use the filtered device list to avoid state pollution.
-		lv, d := types.ListValueFrom(ctx, types.StringType, filteredUsers)
-		diags.Append(d...)
-		if diags.HasError() {
-			return diags
-		}
-		current.UserObjectClass = lv
+	// Refresh managed scalar fields. For numeric and boolean fields, preserve
+	// state when the device does not report a value.
+	deviceModel, d := ldapConfigToModel(ctx, config)
+	diags.Append(d...)
+	if diags.HasError() {
+		return diags
 	}
-	if !current.GroupObjectClass.IsNull() {
-		// Same logic for group classes
-		var configuredGroups []string
-		diags.Append(current.GroupObjectClass.ElementsAs(ctx, &configuredGroups, false)...)
-		if diags.HasError() {
-			return diags
-		}
-		var filteredGroups []string
-		configuredSet := make(map[string]bool)
-		for _, g := range configuredGroups {
-			configuredSet[g] = true
-		}
-		for _, deviceVal := range config.GroupObjectClass {
-			if configuredSet[deviceVal] {
-				filteredGroups = append(filteredGroups, deviceVal)
-			}
-		}
-		lv, d := types.ListValueFrom(ctx, types.StringType, filteredGroups)
-		diags.Append(d...)
-		if diags.HasError() {
-			return diags
-		}
-		current.GroupObjectClass = lv
+	if !current.BaseDN.IsNull() {
+		current.BaseDN = deviceModel.BaseDN
 	}
+	if !current.BindDN.IsNull() {
+		current.BindDN = deviceModel.BindDN
+	}
+	if !current.BindTimeout.IsNull() && !deviceModel.BindTimeout.IsNull() {
+		current.BindTimeout = deviceModel.BindTimeout
+	}
+	if !current.ReadTimeout.IsNull() && !deviceModel.ReadTimeout.IsNull() {
+		current.ReadTimeout = deviceModel.ReadTimeout
+	}
+	if !current.IdleTimeout.IsNull() && !deviceModel.IdleTimeout.IsNull() {
+		current.IdleTimeout = deviceModel.IdleTimeout
+	}
+	if !current.LDAPVersion.IsNull() && !deviceModel.LDAPVersion.IsNull() {
+		current.LDAPVersion = deviceModel.LDAPVersion
+	}
+	if !current.SSL.IsNull() && !deviceModel.SSL.IsNull() {
+		current.SSL = deviceModel.SSL
+	}
+	if !current.ChaseReferrals.IsNull() && !deviceModel.ChaseReferrals.IsNull() {
+		current.ChaseReferrals = deviceModel.ChaseReferrals
+	}
+	if !current.ActiveDirectory.IsNull() && !deviceModel.ActiveDirectory.IsNull() {
+		current.ActiveDirectory = deviceModel.ActiveDirectory
+	}
+	if !current.UnixAttributes.IsNull() && !deviceModel.UnixAttributes.IsNull() {
+		current.UnixAttributes = deviceModel.UnixAttributes
+	}
+	if !current.IgnoreCase.IsNull() && !deviceModel.IgnoreCase.IsNull() {
+		current.IgnoreCase = deviceModel.IgnoreCase
+	}
+
+	// Refresh managed object-class lists as-is to surface additions and removals.
+	userClasses, d := refreshLdapObjectClasses(ctx, current.UserObjectClass, config.UserObjectClass)
+	diags.Append(d...)
+	groupClasses, d := refreshLdapObjectClasses(ctx, current.GroupObjectClass, config.GroupObjectClass)
+	diags.Append(d...)
+	if diags.HasError() {
+		return diags
+	}
+	current.UserObjectClass = userClasses
+	current.GroupObjectClass = groupClasses
 
 	obj, d := types.ObjectValueFrom(ctx, ldapAttrTypes(), current)
 	diags.Append(d...)
@@ -1844,6 +2064,33 @@ func (r *AuthResource) readLdapConfig(ctx context.Context, state *AuthResourceMo
 		state.Ldap = obj
 	}
 	return diags
+}
+
+// refreshLdapObjectClasses returns the state value for an object-class
+// leaf-list given the configured (state) value and the device value.
+//
+// The device list is returned exactly, so entries removed or added
+// out-of-band show up as drift and Terraform's config is restored on the next
+// apply (the client replaces the whole list).
+// An empty configured list means "reset to the device default": the device
+// cannot hold an empty list and answers with its default, so the empty value
+// is kept as-is rather than reported as drift.
+func refreshLdapObjectClasses(ctx context.Context, configured types.List, device []string) (types.List, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if configured.IsNull() || configured.IsUnknown() {
+		return configured, diags
+	}
+	var want []string
+	diags.Append(configured.ElementsAs(ctx, &want, false)...)
+	if diags.HasError() || len(want) == 0 {
+		return configured, diags
+	}
+	if device == nil {
+		device = []string{}
+	}
+	lv, d := types.ListValueFrom(ctx, types.StringType, device)
+	diags.Append(d...)
+	return lv, diags
 }
 
 // ldapModelToConfig converts a Terraform ldapConfigModel to an f5osclient
@@ -1877,9 +2124,11 @@ func ldapModelToConfig(ctx context.Context, lc *ldapConfigModel) (*f5os.LdapConf
 		config.ChaseReferrals = lc.ChaseReferrals.ValueBool()
 	}
 	if !lc.SSL.IsNull() && !lc.SSL.IsUnknown() {
-		v := lc.SSL.ValueBool()
-		if v {
-			config.SSL = &v
+		// The device models ssl as an enumeration (on/off/start_tls), not a bool.
+		if lc.SSL.ValueBool() {
+			config.SSL = "on"
+		} else {
+			config.SSL = "off"
 		}
 	}
 	if !lc.ActiveDirectory.IsNull() && !lc.ActiveDirectory.IsUnknown() {
@@ -1910,6 +2159,37 @@ func ldapModelToConfig(ctx context.Context, lc *ldapConfigModel) (*f5os.LdapConf
 	return config, diags
 }
 
+// ldapBaseDN represents multiple device entries distinctly from a single DN,
+// so stale entries are visible as drift in the scalar Terraform attribute.
+func ldapBaseDN(v interface{}) (string, error) {
+	switch val := v.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return val, nil
+	case []interface{}:
+		entries := make([]string, 0, len(val))
+		for _, entry := range val {
+			s, ok := entry.(string)
+			if !ok {
+				return "", fmt.Errorf("LDAP base contains an entry of type %T", entry)
+			}
+			entries = append(entries, s)
+		}
+		return ldapBaseDN(entries)
+	case []string:
+		if len(val) == 1 {
+			return val[0], nil
+		}
+		if len(val) > 1 {
+			return fmt.Sprintf("%q", val), nil
+		}
+		return "", nil
+	default:
+		return "", fmt.Errorf("LDAP base has unexpected type %T", v)
+	}
+}
+
 // ldapConfigToModel converts an f5osclient LdapConfig to a Terraform
 // ldapConfigModel for populating state. All non-populated fields are left null.
 func ldapConfigToModel(ctx context.Context, config *f5os.LdapConfig) (ldapConfigModel, diag.Diagnostics) {
@@ -1931,7 +2211,12 @@ func ldapConfigToModel(ctx context.Context, config *f5os.LdapConfig) (ldapConfig
 		IgnoreCase:       types.BoolNull(),
 	}
 
-	if v, ok := config.BaseDN.(string); ok && v != "" {
+	v, err := ldapBaseDN(config.BaseDN)
+	if err != nil {
+		diags.AddError("Invalid LDAP base", err.Error())
+		return model, diags
+	}
+	if v != "" {
 		model.BaseDN = types.StringValue(v)
 	}
 	if v, ok := config.BindDN.(string); ok && v != "" {
@@ -1952,7 +2237,11 @@ func ldapConfigToModel(ctx context.Context, config *f5os.LdapConfig) (ldapConfig
 	if v, ok := config.ChaseReferrals.(bool); ok {
 		model.ChaseReferrals = types.BoolValue(v)
 	}
-	if v, ok := config.SSL.(bool); ok {
+	switch v := config.SSL.(type) {
+	case string:
+		// start_tls also secures the connection, so it reads back as true.
+		model.SSL = types.BoolValue(v == "on" || v == "start_tls")
+	case bool:
 		model.SSL = types.BoolValue(v)
 	}
 	if v, ok := config.ActiveDirectory.(bool); ok {

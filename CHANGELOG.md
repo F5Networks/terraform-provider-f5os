@@ -1,9 +1,31 @@
-## 1.15.0 (Unreleased)
+## 1.16.0 (Unreleased)
 
 BREAKING CHANGES:
 FEATURES:
 BUG FIXES:
 IMPROVEMENTS:
+
+## 1.15.0
+
+BREAKING CHANGES:
+* `f5os_auth`: Empty strings are no longer accepted for `ldap.base_dn` or `ldap.bind_dn`. Remove the attribute or set it to `null` to leave it unmanaged
+* `f5os_auth`: Empty `remote_roles[].ldap_group` values are rejected. Omit the attribute to retain the device value
+FEATURES:
+* Added `f5os_server_group` resource to manage AAA server groups (`system aaa server-groups`) of type `LDAP`, `RADIUS`, or `TACACS`, so the group that `f5os_ldap_server` and authentication methods depend on can be managed in Terraform instead of by hand. Creating a group that already exists is refused (import it instead), and changing the type of, or deleting, a group that still has servers is refused because the device would otherwise convert or delete those servers
+* Added `f5os_portgroups` resource to manage the mode of several rSeries port groups in a single request. The device requires adjacent port groups to share a mode and rejects a change to one of them on its own, which made `f5os_portgroup` unable to change pairs such as ports 1 and 2; `f5os_portgroups` sends every change together, so the device validates and applies them as one change and the appliance reboots once instead of once per port group. Only port groups that differ from the device are written, so a configuration that already matches writes nothing and does not reboot
+* Added `f5os_allowed_ip` resource to manage entries of the allow list (System > Security > Allowed IP Addresses). Each entry is a named IPv4 or IPv6 source address with an optional prefix length and port. Entries are managed independently, one resource per entry, and are imported by name. Creating an entry whose name is already on the device is refused, and changing the address family replaces the entry's configuration on the device
+BUG FIXES:
+* `f5os_auth`: Destroy now resets managed LDAP common configuration to device defaults instead of leaving the last applied values behind. This includes clearing a managed bind password; imported readable LDAP values are treated as managed
+* `f5os_auth`: Removing the `ldap` block now resets its managed LDAP common configuration fields to device defaults instead of leaving them on the device
+* `f5os_auth`: Destroy now attempts LDAP, authentication order, and role cleanup independently; LDAP or authentication order cleanup errors retain the resource for retry
+* `f5os_auth`: Fixed `ldap` updates not being applied on the device while Terraform state showed them applied. The device models `base`, `user-object-class`, and `group-object-class` as leaf-lists, and PATCH merges list entries, so changed values were appended to the old ones. These lists are now replaced with PUT. `Read` now refreshes the managed scalar fields (`base_dn`, `bind_dn`, timeouts, `ldap_version`, `chase_referrals`, `active_directory`, `unix_attributes`, `ignore_case`, `ssl`) and the full object-class lists from the device, so values the device did not apply or that were changed out-of-band show up as drift. `base_dn` is now read correctly from the device's list-shaped `base`, including on import
+* `f5os_auth`: Missing managed LDAP base or bind DNs and additional device-side base entries now show up as drift, even when the first base entry matches the configured value. When multiple base entries exist, state displays them together and applying the configured `base_dn` replaces the device list
+* `f5os_auth`: Fixed `ldap.ssl` being sent to the device as a boolean. The device models `ssl` as an enumeration, so `true` is now written as `on` and `false` as `off`; a device set to `start_tls` is read back as `true`
+* `f5os_auth`: Setting `ldap.user_object_class` or `ldap.group_object_class` to an empty list no longer fails with "inconsistent result after apply". The device cannot hold an empty list and resets it to its own value (observed as `posixAccount` and `posixGroup`), so the empty list is kept in state without reporting drift
+* `f5os_auth`: `remote_roles[].ldap_group` is now sent to the device (`ldap-group` leaf of the role config) and read back into state. Previously it was silently dropped from the request, so the device was unchanged and apply failed with "Provider produced inconsistent result after apply". The attribute is now `Optional`/`Computed` like `remote_gid`, and the original `ldap-group` of each managed role is restored on destroy
+* `f5os_auth`: Existing resources now capture missing LDAP group snapshots on update without overwriting original role GIDs. Removing a role from `remote_roles` clears its LDAP group, including when all roles are removed
+IMPROVEMENTS:
+* `f5os_auth`: Destroy restores the original LDAP group for each still-managed role, even if the group was omitted from configuration or changed outside Terraform. Already-absent groups are not deleted again
 
 ## 1.14.0
 

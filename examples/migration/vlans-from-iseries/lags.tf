@@ -6,11 +6,11 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
 
 # ---------------------------------------------------------------------------
 # Configures one F5OS LAG (Link Aggregation Group) per trunk discovered on
-# the source i-Series device, preserving the trunk name, LACP mode
+# the source iSeries device, preserving the trunk name, LACP mode
 # (active/passive) and LACP/static type, member interfaces (mapped to
 # rSeries names), and native/trunk VLAN assignment.
 #
-# This is Phase 5 of the i-Series -> r-Series (F5OS) migration workflow
+# This is Phase 5 of the iSeries -> rSeries (F5OS) migration workflow
 # (VLAN creation, Phase 3/main.tf, and interface configuration, Phase
 # 4/interfaces.tf, are this phase's prerequisites -- both in this same
 # directory): it consumes the trunk portion of the JSON produced by

@@ -10,7 +10,7 @@ output "dns_id" {
 }
 
 output "ntp_servers" {
-  description = "Map of NTP server address to the F5OS-assigned resource id for every NTP server created from the i-Series source."
+  description = "Map of NTP server address to the F5OS-assigned resource id for every NTP server created from the iSeries source."
   value       = { for addr, ntp in f5os_ntp_server.from_iseries : addr => ntp.id }
 }
 
@@ -25,6 +25,6 @@ output "auth_id" {
 }
 
 output "created_users" {
-  description = "Map of username to the F5OS-assigned resource id for every platform user created from the i-Series source."
+  description = "Map of username to the F5OS-assigned resource id for every platform user created from the iSeries source."
   value       = { for name, user in f5os_user.from_iseries : name => user.id }
 }
