@@ -39,7 +39,7 @@ func (r *PortGroupResource) Metadata(_ context.Context, req resource.MetadataReq
 }
 
 func (r *PortGroupResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
-	resp.Schema = schema.Schema{MarkdownDescription: "Manage the mode of a hardware-defined port group on an F5OS rSeries appliance.", Attributes: map[string]schema.Attribute{
+	resp.Schema = schema.Schema{MarkdownDescription: "Manage the mode of a hardware-defined port group on an F5OS rSeries appliance. This resource changes one port group at a time. Adjacent port groups must share a mode, so a mode change that involves more than one port group is rejected by the device; use `f5os_portgroups` for those, which changes them in a single request and reboots the appliance once.", Attributes: map[string]schema.Attribute{
 		"id":                 schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 		"name":               schema.StringAttribute{MarkdownDescription: "Hardware-defined port group name, for example `1/1`.", Required: true, PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
 		"mode":               schema.StringAttribute{MarkdownDescription: "Port group mode supported by the appliance.", Required: true, Validators: []validator.String{stringvalidator.OneOf("MODE_100GB", "MODE_4x25GB", "MODE_40GB", "MODE_4x10GB", "MODE_10GB", "MODE_25GB", "MODE_400GB", "MODE_4x100GB")}},

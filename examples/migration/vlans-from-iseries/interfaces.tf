@@ -6,10 +6,10 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
 
 # ---------------------------------------------------------------------------
 # Configures every F5OS (rSeries) interface discovered on the source
-# i-Series device with its native/trunk VLAN assignment and enabled
+# iSeries device with its native/trunk VLAN assignment and enabled
 # state, matching the source device's interface/VLAN layout.
 #
-# This is Phase 4 of the i-Series -> r-Series (F5OS) migration workflow
+# This is Phase 4 of the iSeries -> rSeries (F5OS) migration workflow
 # (VLAN creation, Phase 3/main.tf in this same directory, is this
 # phase's prerequisite): it consumes the interface portion of the JSON
 # produced by terraform-provider-bigip's `scripts/extract-sys-settings.sh`

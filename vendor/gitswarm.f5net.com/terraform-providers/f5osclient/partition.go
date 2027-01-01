@@ -1009,6 +1009,7 @@ const (
 	uriAAARoles          = "/openconfig-system:system/aaa/authentication/f5-system-aaa:roles"
 	uriAAARoleConfig     = "/openconfig-system:system/aaa/authentication/f5-system-aaa:roles/f5-system-aaa:role=%s/f5-system-aaa:config"
 	uriAAARoleRemoteGID  = "/openconfig-system:system/aaa/authentication/f5-system-aaa:roles/f5-system-aaa:role=%s/f5-system-aaa:config/f5-system-aaa:remote-gid"
+	uriAAARoleLdapGroup  = "/openconfig-system:system/aaa/authentication/f5-system-aaa:roles/f5-system-aaa:role=%s/f5-system-aaa:config/f5-system-aaa:ldap-group"
 	uriAAAPasswordPolicy = "/openconfig-system:system/aaa/f5-openconfig-aaa-password-policy:password-policy/config"
 	// uriAAALoginPolicy targets the login-policy config introduced by the
 	// f5-openconfig-aaa-login-policy YANG module (2024-09-24), available on
@@ -1029,6 +1030,9 @@ type authOrderPayload struct {
 type authRoleConfig struct {
 	Rolename string `json:"f5-system-aaa:rolename"`
 	GID      *int64 `json:"f5-system-aaa:remote-gid,omitempty"`
+	// LdapGroup is the LDAP group filter for the role (F5OS role leaf
+	// ldap-group). nil leaves the existing value untouched.
+	LdapGroup *string `json:"f5-system-aaa:ldap-group,omitempty"`
 }
 
 type authRolePayload struct {
@@ -1121,10 +1125,17 @@ func (c *F5os) ClearAuthOrder() error {
 
 // SetRoleConfig creates/updates a role with a specific gid
 func (c *F5os) SetRoleConfig(rolename string, gid *int64) error {
+	return c.SetRoleConfigWithLdapGroup(rolename, gid, nil)
+}
+
+// SetRoleConfigWithLdapGroup creates/updates a role with a specific gid and
+// LDAP group. A nil gid or ldapGroup leaves that leaf untouched.
+func (c *F5os) SetRoleConfigWithLdapGroup(rolename string, gid *int64, ldapGroup *string) error {
 	uri := fmt.Sprintf(uriAAARoleConfig, rolename)
 	config := authRoleConfig{
-		Rolename: rolename,
-		GID:      gid,
+		Rolename:  rolename,
+		GID:       gid,
+		LdapGroup: ldapGroup,
 	}
 	payload := authRolePayload{Config: config}
 	body, err := json.Marshal(payload)
@@ -1149,9 +1160,41 @@ func (c *F5os) ClearRoleRemoteGID(rolename string) error {
 	return nil
 }
 
+// ClearRoleLdapGroup deletes the ldap-group leaf for a role, returning it to
+// the device default (unset).
+func (c *F5os) ClearRoleLdapGroup(rolename string) error {
+	uri := fmt.Sprintf(uriAAARoleLdapGroup, rolename)
+	if err := c.DeleteRequest(uri); err != nil {
+		return fmt.Errorf("DELETE role ldap-group failed: %w", err)
+	}
+	return nil
+}
+
+// RoleDetails holds the per-role settings read from the device.
+type RoleDetails struct {
+	// RemoteGID is 0 when the role has no remote-gid configured.
+	RemoteGID int
+	// LdapGroup is "" when the role has no ldap-group configured.
+	LdapGroup string
+}
+
 // GetRoles returns map[rolename]remote-gid for all roles on the device.
 // Roles without a remote-gid configured will have a value of 0.
 func (c *F5os) GetRoles() (map[string]int, error) {
+	details, err := c.GetRoleDetails()
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]int, len(details))
+	for name, d := range details {
+		result[name] = d.RemoteGID
+	}
+	return result, nil
+}
+
+// GetRoleDetails returns the remote-gid and ldap-group for all roles on the
+// device, keyed by rolename.
+func (c *F5os) GetRoleDetails() (map[string]RoleDetails, error) {
 	resp, err := c.GetRequest(uriAAARoles)
 	if err != nil {
 		return nil, fmt.Errorf("GET roles failed: %w", err)
@@ -1161,7 +1204,7 @@ func (c *F5os) GetRoles() (map[string]int, error) {
 		return nil, fmt.Errorf("invalid JSON for roles: %w", err)
 	}
 
-	result := make(map[string]int)
+	result := make(map[string]RoleDetails)
 	// Try to find roles array regardless of namespace
 	var rolesArray []any
 	if v, ok := raw["f5-system-aaa:roles"]; ok {
@@ -1175,7 +1218,7 @@ func (c *F5os) GetRoles() (map[string]int, error) {
 	for _, roleRaw := range rolesArray {
 		if roleMap, ok := roleRaw.(map[string]any); ok {
 			var name string
-			var gid int
+			var details RoleDetails
 
 			if nameRaw, ok := roleMap["rolename"]; ok {
 				name, _ = nameRaw.(string)
@@ -1190,13 +1233,16 @@ func (c *F5os) GetRoles() (map[string]int, error) {
 					// stays at the zero value.
 					if rgidRaw, ok := configMap["remote-gid"]; ok {
 						if rgidFloat, ok := rgidRaw.(float64); ok {
-							gid = int(rgidFloat)
+							details.RemoteGID = int(rgidFloat)
 						}
+					}
+					if group, ok := configMap["ldap-group"].(string); ok {
+						details.LdapGroup = group
 					}
 				}
 			}
 			if name != "" {
-				result[name] = gid
+				result[name] = details
 			}
 		}
 	}

@@ -16,13 +16,22 @@ Manage AAA authentication on F5OS. Includes authentication method order, role GI
 ## Example Usage
 
 ```terraform
-# Example: Configure authentication order and role GID mappings
+# Example: Configure authentication order and role GID / LDAP group mappings
+variable "ldap_bind_password" {
+  type      = string
+  sensitive = true
+}
+
 resource "f5os_auth" "aaa" {
   auth_order = ["local", "ldap", "radius"]
 
+  # remote_gid maps a role to a group ID for remote authentication.
+  # ldap_group maps a role to an LDAP group filter and, for LDAP only,
+  # supersedes remote_gid. The original values are restored on destroy.
   remote_roles = [
     { rolename = "admin", remote_gid = 9000 },
     { rolename = "operator", remote_gid = 9001 },
+    { rolename = "user", ldap_group = "cn=f5_guests" },
   ]
 
   password_policy = {
@@ -49,8 +58,22 @@ resource "f5os_auth" "aaa" {
     ssh_max_session_limit      = 10
   }
 
-  # ldap object classes are only supported on F5OS 2.0.0 and later.
+  # ldap common settings. Only the fields you set are managed.
+  # The object-class lists are only supported on F5OS 2.0.0 and later.
+  # Setting a list to [] resets it to the device's own value.
   ldap = {
+    base_dn            = "dc=example,dc=com"
+    bind_dn            = "cn=admin,dc=example,dc=com"
+    bind_pw            = var.ldap_bind_password # write-only; never read back
+    bind_timeout       = 10
+    read_timeout       = 30
+    idle_timeout       = 60
+    ldap_version       = 3
+    ssl                = true # device ssl mode "on"; "start_tls" is not settable
+    chase_referrals    = true
+    active_directory   = false
+    unix_attributes    = true
+    ignore_case        = false
     user_object_class  = ["posixAccount"]
     group_object_class = ["posixGroup"]
   }
@@ -63,7 +86,7 @@ resource "f5os_auth" "aaa" {
 ### Optional
 
 - `auth_order` (List of String) Ordered list of authentication methods. Allowed values: local, radius, tacacs, ldap.
-- `ldap` (Attributes) Consolidated LDAP server configuration. Only fields you specify are managed; unspecified fields are left at device defaults. (see [below for nested schema](#nestedatt--ldap))
+- `ldap` (Attributes) Consolidated LDAP server configuration. Only fields you specify are managed; unspecified fields are left unchanged. On destroy or removal of the ldap block, managed fields are reset to device defaults, not their previous values. This includes clearing a managed bind password. Import populates readable device values in state, which are then treated as managed; bind_pw is not read or managed by import. (see [below for nested schema](#nestedatt--ldap))
 - `login_policy` (Attributes) AAA login-policy settings. Only supported on F5OS >= 2.0.0. Only fields you specify are managed; unspecified fields are left at device defaults. (see [below for nested schema](#nestedatt--login_policy))
 - `password_policy` (Attributes) Password policy settings. Only fields you specify are managed; unspecified fields are left at device defaults. (see [below for nested schema](#nestedatt--password_policy))
 - `remote_roles` (Attributes Set) Remote role mappings. Configure role GID (and optionally LDAP group association). (see [below for nested schema](#nestedatt--remote_roles))
@@ -78,19 +101,19 @@ resource "f5os_auth" "aaa" {
 Optional:
 
 - `active_directory` (Boolean) Optimize for Active Directory compatibility.
-- `base_dn` (String) Base distinguished name for LDAP searches.
-- `bind_dn` (String) Bind distinguished name for LDAP connections.
+- `base_dn` (String) Base distinguished name for LDAP searches. Must not be empty; omit the attribute to leave it unmanaged. If the device has multiple base entries, Terraform reports them as drift; applying the configured value replaces the entire list.
+- `bind_dn` (String) Bind distinguished name for LDAP connections. Must not be empty; omit the attribute to leave it unmanaged. If a managed bind DN is removed from the device, Terraform reports it as drift.
 - `bind_pw` (String, Sensitive) Bind password for LDAP connections. This is a write-only field and cannot be read back from the device.
 - `bind_timeout` (Number) Bind operation timeout in seconds.
 - `chase_referrals` (Boolean) Whether to chase LDAP referrals.
-- `group_object_class` (List of String) Object classes used when searching for LDAP group objects (e.g. ["posixGroup"]). Only supported on F5OS >= 2.0.0.
+- `group_object_class` (List of String) Object classes used when searching for LDAP group objects (e.g. ["posixGroup"]). An empty list resets the device to its default. Only supported on F5OS >= 2.0.0.
 - `idle_timeout` (Number) Idle connection timeout in seconds.
 - `ignore_case` (Boolean) Ignore case in LDAP searches.
 - `ldap_version` (Number) LDAP protocol version (2 or 3).
 - `read_timeout` (Number) Read operation timeout in seconds.
-- `ssl` (Boolean) Enable SSL/TLS for LDAP connections.
+- `ssl` (Boolean) Enable SSL/TLS for LDAP connections. `true` sets the device's ssl mode to `on` and `false` to `off`; a device set to `start_tls` is read back as `true`.
 - `unix_attributes` (Boolean) Support UNIX-style attributes in LDAP.
-- `user_object_class` (List of String) Object classes used when searching for LDAP user objects (e.g. ["posixAccount"]). Only supported on F5OS >= 2.0.0.
+- `user_object_class` (List of String) Object classes used when searching for LDAP user objects (e.g. ["posixAccount"]). An empty list resets the device to its default. Only supported on F5OS >= 2.0.0.
 
 
 <a id="nestedatt--login_policy"></a>
@@ -139,7 +162,7 @@ Required:
 
 Optional:
 
-- `ldap_group` (String)
+- `ldap_group` (String) LDAP group filter (for example `cn=f5_admins`) used for remote authentication of this role. If set, it supersedes `remote_gid` for LDAP only and must not be empty. When omitted, the value on the device is kept. Removing a role that Terraform wrote an LDAP group to from `remote_roles` clears its LDAP group; roles Terraform never wrote to (for example, roles that only appeared after import) are left unchanged. For roles still managed at destroy, the original value is restored, even if the group was omitted or changed outside Terraform.
 - `remote_gid` (Number)
 
 ## Import
@@ -148,5 +171,7 @@ Import is supported using the following syntax:
 
 ```shell
 # Auth resource can be imported using a fixed identifier.
+# On F5OS 2.0.0 and later the import also reads the ldap block from the device
+# (bind_pw is write-only and is not imported).
 terraform import f5os_auth.example auth
 ```

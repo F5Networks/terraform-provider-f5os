@@ -50,9 +50,11 @@ func (r *LdapServerResource) Metadata(_ context.Context, req resource.MetadataRe
 func (r *LdapServerResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Manages an individual LDAP server within an LDAP-type server group on F5OS. " +
-			"LDAP servers must be defined within a named server group before they can be referenced by authentication policies.",
+			"LDAP servers must be defined within a named server group before they can be referenced by authentication policies. " +
+			"The server group can be managed with the `f5os_server_group` resource.",
 		MarkdownDescription: "Manages an individual LDAP server within an LDAP-type server group on F5OS. " +
-			"LDAP servers must be defined within a named server group before they can be referenced by authentication policies.",
+			"LDAP servers must be defined within a named server group before they can be referenced by authentication policies. " +
+			"The server group can be managed with the `f5os_server_group` resource.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description:         "Server group and address identifier (computed)",

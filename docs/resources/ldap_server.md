@@ -3,19 +3,25 @@
 page_title: "f5os_ldap_server Resource - terraform-provider-f5os"
 subcategory: ""
 description: |-
-  Manages an individual LDAP server within an LDAP-type server group on F5OS. LDAP servers must be defined within a named server group before they can be referenced by authentication policies.
+  Manages an individual LDAP server within an LDAP-type server group on F5OS. LDAP servers must be defined within a named server group before they can be referenced by authentication policies. The server group can be managed with the f5os_server_group resource.
 ---
 
 # f5os_ldap_server (Resource)
 
-Manages an individual LDAP server within an LDAP-type server group on F5OS. LDAP servers must be defined within a named server group before they can be referenced by authentication policies.
+Manages an individual LDAP server within an LDAP-type server group on F5OS. LDAP servers must be defined within a named server group before they can be referenced by authentication policies. The server group can be managed with the `f5os_server_group` resource.
 
 ## Example Usage
 
 ```terraform
-# Basic LDAPS example.
+# Basic LDAPS example. The server group must exist first, for example one
+# managed with f5os_server_group.
+resource "f5os_server_group" "ldap" {
+  name = "ldap-servers"
+  type = "LDAP"
+}
+
 resource "f5os_ldap_server" "example" {
-  server_group = "ldap-servers"
+  server_group = f5os_server_group.ldap.name
   address      = "192.0.2.10"
   auth_port    = 636
   type         = "ldaps"
@@ -23,14 +29,14 @@ resource "f5os_ldap_server" "example" {
 
 # Example with default LDAP port (389).
 resource "f5os_ldap_server" "example_standard" {
-  server_group = "ldap-servers"
+  server_group = f5os_server_group.ldap.name
   address      = "192.0.2.11"
   type         = "ldap"
 }
 
 # Example with minimal configuration (uses device defaults for port and type).
 resource "f5os_ldap_server" "example_minimal" {
-  server_group = "ldap-servers"
+  server_group = f5os_server_group.ldap.name
   address      = "192.0.2.12"
 }
 ```

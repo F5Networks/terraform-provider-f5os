@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"testing"
 
@@ -30,6 +31,14 @@ func TestAccUserPasswordChangeResource(t *testing.T) {
 }
 
 func TestAccUserPasswordChangeResource_StandardUser(t *testing.T) {
+	// Skip immediately when TF_ACC is not set. testAccCreateEphemeralUser below
+	// connects to a real device before resource.Test's own PreCheck/TF_ACC skip
+	// logic would run, so without this guard a missing F5OS_HOST causes a slow
+	// (~50s) series of connection retries instead of an instant skip.
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("Acceptance tests skipped unless env 'TF_ACC' set")
+	}
+
 	const (
 		username    = "pwchgtest2025"
 		oldPassword = "OldPass!2024Abcd"

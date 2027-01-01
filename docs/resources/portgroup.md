@@ -3,12 +3,12 @@
 page_title: "f5os_portgroup Resource - terraform-provider-f5os"
 subcategory: ""
 description: |-
-  Manage the mode of a hardware-defined port group on an F5OS rSeries appliance.
+  Manage the mode of a hardware-defined port group on an F5OS rSeries appliance. This resource changes one port group at a time. Adjacent port groups must share a mode, so a mode change that involves more than one port group is rejected by the device; use f5os_portgroups for those, which changes them in a single request and reboots the appliance once.
 ---
 
 # f5os_portgroup (Resource)
 
-Manage the mode of a hardware-defined port group on an F5OS rSeries appliance.
+Manage the mode of a hardware-defined port group on an F5OS rSeries appliance. This resource changes one port group at a time. Adjacent port groups must share a mode, so a mode change that involves more than one port group is rejected by the device; use `f5os_portgroups` for those, which changes them in a single request and reboots the appliance once.
 
 ## Example Usage
 

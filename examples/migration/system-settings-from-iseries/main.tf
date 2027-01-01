@@ -7,9 +7,9 @@ If a copy of the MPL was not distributed with this file, You can obtain one at h
 # ---------------------------------------------------------------------------
 # Configures DNS, NTP, SNMP, AAA authentication, and local platform users
 # on the F5OS (rSeries appliance or Velos chassis partition) layer to
-# match settings discovered on a source BIG-IP i-Series device.
+# match settings discovered on a source BIG-IP iSeries device.
 #
-# This is a system-settings phase of an i-Series -> r-Series (F5OS)
+# This is a system-settings phase of an iSeries -> rSeries (F5OS)
 # migration workflow, parallel to (and independent of) the VLAN creation
 # workflow in examples/migration/vlans-from-iseries: it consumes the
 # DNS/NTP/SNMP/user portions of the JSON produced by
@@ -44,7 +44,7 @@ resource "f5os_dns" "from_iseries" {
   # f5os_dns.dns_servers is Required (see
   # internal/provider/dns_resource.go): an empty list fails at apply
   # time with a device error, not a clear Terraform-side message. This
-  # configuration is applied whether or not the source i-Series device
+  # configuration is applied whether or not the source iSeries device
   # had a bigip_sys_dns entry (var.dns_servers defaults to []), so guard
   # creation on at least one discovered DNS server instead.
   count = length(var.dns_servers) > 0 ? 1 : 0
